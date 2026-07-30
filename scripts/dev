@@ -1,0 +1,2158 @@
+#!/usr/bin/env zsh
+# scripts/dev — start/stop the local Fishhawk dev stack
+set -euo pipefail
+
+REPO_ROOT="${0:A:h:h}"
+PID_FILE="${REPO_ROOT}/.fishhawk/dev.pid"
+NONCE_FILE="${REPO_ROOT}/.fishhawk/dev.nonce"
+K8S_PF_PID_FILE="${REPO_ROOT}/.fishhawk/k8s-pf.pid"
+K8S_JAEGER_PF_PID_FILE="${REPO_ROOT}/.fishhawk/k8s-jaeger-pf.pid"
+LOG_DIR="${REPO_ROOT}/logs"
+LOG_FILE="${LOG_DIR}/fishhawkd.log"
+BIN="${REPO_ROOT}/bin/fishhawkd"
+# Acceptance preview (E31.18 / #1569): a second fishhawkd built from the run's
+# merge-candidate SHA in a detached worktree, serving on its own port against
+# its own database. The binary lives INSIDE the worktree so preview-down's
+# worktree removal cleans it up with everything else. The worktree sits under
+# the already-gitignored .fishhawk/cache/ — a live preview must never show as
+# untracked in the main repo, or `git status` goes dirty and _dev_git_sha
+# starts stamping dev builds -dirty (which the runner's fail-closed staleness
+# probe would then correctly reject).
+PREVIEW_PID_FILE="${REPO_ROOT}/.fishhawk/preview.pid"
+PREVIEW_WORKTREE="${REPO_ROOT}/.fishhawk/cache/preview-worktree"
+PREVIEW_LOG_FILE="${LOG_DIR}/fishhawkd-preview.log"
+
+cmd="${1:-}"
+
+_die() { print -u2 "error: $*"; exit 1 }
+
+# ZERR diagnostic trap. zsh auto-installs a function named TRAPZERR as the ZERR
+# (error) trap: it fires on any command returning non-zero in a NON-tested
+# context — exactly where `set -e` (ERR_EXIT) would abort. Without this, an
+# intermittent top-level abort (issue #631) exits 1 with literally zero output
+# and is undiagnosable. We print the failing command's exit code and file:line
+# to stderr so the next recurrence pins the exact trigger. Use ${funcfiletrace[1]}
+# (the call site of this trap function) — bare ${LINENO} inside a TRAPZERR
+# function reports the trap's own internal line in zsh, not the error site.
+# Stays silent in normal operation: ZERR does not fire for commands whose status
+# is tested by if/while/until/&&/||/! (e.g. _build_binary in an `if`,
+# _await_healthz in `if !`, _pg_ready in `&&`/`||`).
+TRAPZERR() {
+  local code=$?
+  print -u2 "scripts/dev: command failed (exit ${code}) at line ${funcfiletrace[1]}"
+}
+
+_pg_ready() {
+  local host="${PGHOST:-localhost}"
+  local port="${PGPORT:-5432}"
+
+  # Parse host:port from DATABASE_URL if set
+  if [[ -n "${FISHHAWKD_DATABASE_URL:-}" ]]; then
+    local stripped="${FISHHAWKD_DATABASE_URL#*://}"   # drop scheme
+    stripped="${stripped#*@}"                          # drop user:pass@
+    local hostport="${stripped%%/*}"                   # take host:port before /
+    host="${hostport%%:*}"
+    port="${hostport##*:}"
+    if [[ "$host" == "$port" ]]; then port=5432; fi   # no colon — default port
+  fi
+
+  if command -v pg_isready &>/dev/null; then
+    pg_isready -h "$host" -p "$port" -q
+  else
+    nc -z "$host" "$port" 2>/dev/null
+  fi
+}
+
+_minio_ready() {
+  local endpoint="${MINIO_ENDPOINT:-http://localhost:9000}"
+  curl --silent --fail --max-time 3 "${endpoint}/minio/health/live" &>/dev/null
+}
+
+# Derive the fishhawkd listen port from FISHHAWKD_ADDR (default ':8080').
+# FISHHAWKD_ADDR may be ':8080' or '127.0.0.1:8080'; take the port after the
+# last colon, defaulting to 8080 when unset/portless. Single source of truth
+# for up's readiness gate/preflight and down's port fallback, so all of them
+# stay correct if the operator overrides the listen address in .env
+# (.env.example documents FISHHAWKD_ADDR defaulting to :8080).
+_healthz_port() {
+  local addr="${FISHHAWKD_ADDR:-:8080}"
+  local port="${addr##*:}"
+  if [[ -z "$port" || "$port" == "$addr" ]]; then port=8080; fi
+  print "$port"
+}
+
+# Health endpoint URL for the port _healthz_port derives.
+_healthz_url() {
+  print "http://localhost:$(_healthz_port)/healthz"
+}
+
+# Pid(s) holding a LISTEN socket on TCP <port>, one per line; prints nothing
+# (and exits non-zero, lsof's no-match status) when the port is free. -t emits
+# pids only, -sTCP:LISTEN filters to listening state, -nP skips name lookups.
+# Callers must guard on `command -v lsof` (warn-and-degrade, never abort) and
+# invoke this in a tested context so the free-port non-zero exit stays
+# set -e / TRAPZERR quiet (#631 discipline).
+_port_listeners() {
+  local port="$1"
+  lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null
+}
+
+# Post-gate listener-identity check (#965): a healthy /healthz proves only that
+# SOMETHING answers the port — a stale daemon squatting there satisfies the
+# gate while the freshly spawned fishhawkd dies on 'bind: address already in
+# use'. Require the pid listening on <port> to be the spawned <expected_pid>;
+# on mismatch (a squatter raced in, or the child died right after the poll)
+# follow the #628 fail-loud contract: diagnostic naming expected vs actual
+# pid(s), `tail -n 15` of <log_file> (which carries the bind error), non-zero
+# return. With lsof unavailable, warn and return 0 (degraded: no identity
+# check, today's behavior).
+_verify_listener_identity() {
+  local expected_pid="$1"
+  local port="$2"
+  local log_file="$3"
+
+  if ! command -v lsof &>/dev/null; then
+    print "warning: lsof not found — skipping listener-identity check on port ${port}"
+    return 0
+  fi
+
+  local listeners=""
+  if ! listeners="$(_port_listeners "$port")"; then
+    listeners=""
+  fi
+
+  local -a lpids=()
+  local lpid
+  for lpid in "${(f)listeners}"; do
+    if [[ -n "$lpid" ]]; then lpids+=("$lpid"); fi
+  done
+
+  if (( ${lpids[(Ie)$expected_pid]} )); then
+    return 0
+  fi
+
+  local actual="${(j:, :)lpids}"
+  if [[ -z "$actual" ]]; then actual="none"; fi
+  print -u2 "error: port ${port} listener is pid(s) ${actual}, not the spawned fishhawkd (expected pid ${expected_pid}) — stale-daemon squatter (#965)"
+  print -u2 "last ${log_file} lines:"
+  tail -n 15 "$log_file" >&2
+  return 1
+}
+
+# Per-spawn opaque identity token (#1018): 16 random bytes, hex-encoded. The
+# daemon echoes it back in the /healthz body, so a round-trip match proves the
+# listener IS the spawn we started — surviving OS pid reuse, which the #965
+# pid comparison cannot. Pure (od/tr are POSIX; no scripts/dev state) so
+# scripts/test-dev can assert shape + uniqueness directly.
+_generate_start_nonce() {
+  od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+# Extract the start_nonce value from a /healthz JSON body; prints the nonce or
+# nothing when the field is absent. Matches the compact `"key":"value"` shape
+# Go's encoding/json emits (no whitespace around the colon) — the backend test
+# TestHandleHealth_StartNonce pins that exact byte shape from the other side
+# of the seam. Always returns 0 (the grep miss is if-tested) so callers can
+# command-substitute it in non-tested contexts under set -e.
+_nonce_from_healthz_body() {
+  local body="$1"
+  local match=""
+  if match="$(print -r -- "$body" | grep -Eo '"start_nonce":"[^"]*"' | head -n 1)"; then
+    print -r -- "$match" | cut -d'"' -f4
+  fi
+}
+
+# Nonce round-trip identity check (#1018) — the primary post-gate listener
+# identity proof. Curls <url> (same flags as _await_healthz) and compares the
+# echoed start_nonce against <expected_nonce>. Returns:
+#   0  exact match — the listener is provably the daemon we spawned
+#   1  mismatch or curl failure — #628 fail-loud contract: diagnostic naming
+#      expected vs actual nonce, `tail -n 15` of <log_file>, to stderr
+#   2  body carries no start_nonce field (pre-nonce fishhawkd binary) — the
+#      caller degrades to the #965 pid identity check
+_verify_healthz_nonce() {
+  local url="$1"
+  local expected="$2"
+  local log_file="$3"
+
+  local body=""
+  if ! body="$(curl --silent --fail --max-time 2 "$url" 2>/dev/null)"; then
+    print -u2 "error: could not fetch ${url} for the start_nonce identity check (expected nonce ${expected}) (#1018)"
+    print -u2 "last ${log_file} lines:"
+    tail -n 15 "$log_file" >&2
+    return 1
+  fi
+
+  if [[ "$body" != *'"start_nonce"'* ]]; then
+    return 2
+  fi
+
+  local actual=""
+  actual="$(_nonce_from_healthz_body "$body")"
+  if [[ "$actual" == "$expected" ]]; then
+    return 0
+  fi
+
+  print -u2 "error: /healthz start_nonce is '${actual}', not the spawned fishhawkd's '${expected}' — the listener is not the daemon we started (#1018)"
+  print -u2 "last ${log_file} lines:"
+  tail -n 15 "$log_file" >&2
+  return 1
+}
+
+# cmd_down port fallback (#965): after the pid-file kill (or when the pid file
+# is missing), the port must actually be free — 'down succeeded but a daemon
+# still serves the port' is the exact false-success shape. If <port> is still
+# bound: a listener proven ours by the start_nonce round-trip (#1018), or one
+# whose command is fishhawkd, is a stale orphan (lost pid file) — kill it
+# TERM→5s→KILL, report it, and remove <pid_file>; anything else is reported to
+# stderr and the function returns non-zero, refusing to claim success (another
+# tool may legitimately hold the port; killing it from a stack-teardown script
+# would be destructive). lsof missing degrades to a warning + success (no port
+# check, today's behavior).
+_down_port_fallback() {
+  local port="$1"
+  local pid_file="$2"
+  local nonce_file="${3:-}"
+
+  if ! command -v lsof &>/dev/null; then
+    print "warning: lsof not found — skipping port ${port} squatter check"
+    return 0
+  fi
+
+  local listeners=""
+  if ! listeners="$(_port_listeners "$port")"; then
+    return 0
+  fi
+
+  # Nonce upgrade (#1018): when this stack's nonce file exists and the
+  # listener's /healthz echoes EXACTLY that nonce, the listener is proven to
+  # be our stale fishhawkd — take the kill leg with that provenance. ANY other
+  # outcome (no nonce file, healthz unreachable / non-HTTP listener, a body
+  # without start_nonce — a pre-nonce binary, or a DIFFERENT nonce — an older
+  # spawn's orphan) degrades to the comm-basename heuristic below UNCHANGED:
+  # the nonce only upgrades confidence, it never blocks the #965 path.
+  local nonce_verified=0
+  if [[ -n "$nonce_file" && -f "$nonce_file" ]]; then
+    local expected="" body="" actual=""
+    expected="$(cat "$nonce_file")"
+    if body="$(curl --silent --fail --max-time 2 "http://localhost:${port}/healthz" 2>/dev/null)"; then
+      actual="$(_nonce_from_healthz_body "$body")"
+      if [[ -n "$expected" && "$actual" == "$expected" ]]; then
+        nonce_verified=1
+      fi
+    fi
+  fi
+
+  local lpid comm rc=0
+  while IFS= read -r lpid; do
+    if [[ -z "$lpid" ]]; then continue; fi
+    comm="?"
+    if ! comm="$(ps -p "$lpid" -o comm= 2>/dev/null)"; then comm="?"; fi
+    if (( nonce_verified )) || [[ "${comm:t}" == "fishhawkd" ]]; then
+      kill -TERM "$lpid" 2>/dev/null || true
+      local i=0
+      while kill -0 "$lpid" 2>/dev/null && (( i < 5 )); do
+        sleep 1
+        (( ++i ))   # pre-increment; post-increment returns 1 at i==0 → set -e abort (#631)
+      done
+      if kill -0 "$lpid" 2>/dev/null; then
+        kill -KILL "$lpid" 2>/dev/null || true
+      fi
+      if (( nonce_verified )); then
+        print "killed nonce-verified stale fishhawkd (pid ${lpid}) on port ${port} (#1018)"
+      else
+        print "killed stale fishhawkd squatter (pid ${lpid}) on port ${port}"
+      fi
+      rm -f "$pid_file"
+    else
+      print -u2 "error: port ${port} is still held by pid ${lpid} (${comm:t}) — not fishhawkd; refusing to report a clean shutdown"
+      rc=1
+    fi
+  done <<< "$listeners"
+  return $rc
+}
+
+# Sweep numbered duplicate pid files ('dev 2.pid' … — the shapes observed in
+# #965; never dev.pid itself) so strays can't accumulate or be mistaken for
+# the live pid file. Parameterized on the directory so scripts/test-dev can
+# drive it against a tempdir. (N) makes the glob expand to nothing when there
+# are no strays.
+_clean_stray_pid_files() {
+  local dir="$1"
+  local f
+  for f in "${dir}"/dev\ *.pid(N); do
+    rm -f "$f"
+    print "removed stray pid file: ${f:t}"
+  done
+}
+
+# Sweep numbered duplicate nonce files ('dev 2.nonce' … — the macOS/iCloud
+# duplicate-name pattern, same origin as the 'dev 2.pid' strays above, #1623)
+# so they can't dirty the tree or be mistaken for the live nonce file. Glob is
+# SPACE-prefixed and never matches the canonical dev.nonce — cmd_down defers
+# removing that one until after _down_port_fallback proves listener ownership
+# (#1018), and cmd_up writes it before spawn. (N) makes the glob expand to
+# nothing when there are no strays.
+_clean_stray_nonce_files() {
+  local dir="$1"
+  local f
+  for f in "${dir}"/dev\ *.nonce(N); do
+    rm -f "$f"
+    print "removed stray nonce file: ${f:t}"
+  done
+}
+
+# Local image tag the Docker-Desktop Kubernetes bring-up builds and the chart is
+# pointed at via `--set image.tag=dev-local`. Docker Desktop's k8s shares the host
+# Docker daemon image store, so a locally built image under this tag is resolvable
+# in-cluster with pullPolicy: IfNotPresent — no registry push / kind load needed.
+# Pure (no git/cluster), so scripts/test-dev can assert the tag directly.
+_k8s_image_ref() {
+  print "ghcr.io/kuhlman-labs/fishhawkd:dev-local"
+}
+
+# Health endpoint reached through the k8s port-forward. The forward maps a host
+# port (arg 1, default 8080) to the in-cluster fishhawkd Service, so the URL is
+# always localhost-flavored regardless of the cluster topology. Mirrors
+# _healthz_url so the readiness gate stays correct if the forwarded port changes.
+_k8s_healthz_url() {
+  local port="${1:-8080}"
+  print "http://localhost:${port}/healthz"
+}
+
+# Poll <url> until fishhawkd <pid> answers GET /healthz, for up to <deadline>
+# seconds (default 10). Returns 0 on the first healthy response. Returns 1 early
+# if the process has already exited (kill -0 fails — spawn-then-die fails fast
+# instead of waiting the full deadline) or if the deadline elapses. Reuses the
+# minio curl flags for consistency; runs the checks inside if-conditions so
+# `set -e` does not abort the loop.
+_await_healthz() {
+  local pid="$1"
+  local url="$2"
+  local deadline="${3:-10}"
+  local i=0
+  while (( i < deadline )); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      return 1
+    fi
+    if curl --silent --fail --max-time 2 "$url" &>/dev/null; then
+      return 0
+    fi
+    sleep 1
+    (( ++i ))   # pre-increment; post-increment returns 1 at i==0 → set -e abort (#631)
+  done
+  return 1
+}
+
+# Populates global rebuild_set: binary_name -> trigger_reason.
+# trigger_reason values: "__baseline__" (fishhawkd always-on), a changed file path
+# (matrix match), or unset (no trigger found for this binary).
+_detect_rebuild_set() {
+  # fishhawkd is always rebuilt as the baseline regardless of diff
+  rebuild_set[fishhawkd]="__baseline__"
+
+  local base_ref="origin/main"
+  if ! git rev-parse --verify "$base_ref" &>/dev/null 2>&1; then
+    print "warning: origin/main not available — falling back to main...HEAD"
+    base_ref="main"
+  fi
+
+  local changed_files
+  if ! changed_files="$(git diff --name-only "${base_ref}...HEAD" 2>/dev/null)"; then
+    print "warning: git diff failed — rebuilding all binaries"
+    rebuild_set[fishhawk-mcp]="__all__"
+    rebuild_set[fishhawk-mcp-shim]="__all__"
+    rebuild_set[fishhawk-runner]="__all__"
+    rebuild_set[fishhawk]="__all__"
+    return
+  fi
+
+  [[ -z "$changed_files" ]] && return
+
+  local f
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+
+    case "$f" in
+      # Shared libs trigger the four version-coupled binaries. Do NOT `return`
+      # here: fishhawk-mcp-shim is deliberately NOT in this case (it rebuilds
+      # only on its own trigger glob), so a diff touching both a shared lib AND
+      # the shim would drop the shim trigger if we short-circuited. Fall through
+      # so a later shim path in the same diff still marks it.
+      backend/internal/plan/*|backend/internal/spec/*)
+        if [[ "${rebuild_set[fishhawkd]}" == "__baseline__" ]]; then rebuild_set[fishhawkd]="$f"; fi
+        if [[ -z "${rebuild_set[fishhawk-mcp]:-}" ]];    then rebuild_set[fishhawk-mcp]="$f"; fi
+        if [[ -z "${rebuild_set[fishhawk-runner]:-}" ]]; then rebuild_set[fishhawk-runner]="$f"; fi
+        if [[ -z "${rebuild_set[fishhawk]:-}" ]];        then rebuild_set[fishhawk]="$f"; fi
+        ;;
+      backend/cmd/fishhawkd/*|backend/internal/*)
+        if [[ "${rebuild_set[fishhawkd]}" == "__baseline__" ]]; then rebuild_set[fishhawkd]="$f"; fi
+        ;;
+      # The shim's own trigger glob only — the literal `/` after fishhawk-mcp
+      # keeps `backend/cmd/fishhawk-mcp/*` (below) from matching shim paths, and
+      # this glob from matching plain-mcp paths (cross-glob non-collision).
+      backend/cmd/fishhawk-mcp-shim/*)
+        if [[ -z "${rebuild_set[fishhawk-mcp-shim]:-}" ]]; then rebuild_set[fishhawk-mcp-shim]="$f"; fi
+        ;;
+      backend/cmd/fishhawk-mcp/*)
+        if [[ -z "${rebuild_set[fishhawk-mcp]:-}" ]]; then rebuild_set[fishhawk-mcp]="$f"; fi
+        ;;
+      runner/cmd/fishhawk-runner/*|runner/internal/*)
+        if [[ -z "${rebuild_set[fishhawk-runner]:-}" ]]; then rebuild_set[fishhawk-runner]="$f"; fi
+        ;;
+      cli/cmd/fishhawk/*|cli/internal/*)
+        if [[ -z "${rebuild_set[fishhawk]:-}" ]]; then rebuild_set[fishhawk]="$f"; fi
+        ;;
+    esac
+  done <<< "$changed_files"
+}
+
+# Pure: append "-dirty" to a short SHA iff the porcelain text is non-empty.
+# `git status --porcelain` emits empty output iff the working tree is clean
+# (untracked files count as dirty — deliberate: they can affect the build).
+# Git-free so scripts/test-dev can drive it with crafted input.
+_sha_with_dirty() {
+  local sha="$1"
+  local porcelain="$2"
+  if [[ -n "$porcelain" ]]; then
+    print -r -- "${sha}-dirty"
+  else
+    print -r -- "$sha"
+  fi
+}
+
+# Pure: map a binary name to the -ldflags string stamping GitSHA into its
+# version package. CAUTION: -ldflags -X on a package path that doesn't declare
+# the var is a SILENT no-op, not a build error — scripts/test-dev body-greps
+# each path here against the `var GitSHA` declaration in the matching
+# version.go so a package move/rename fails the suite instead of silently
+# producing unstamped binaries. Git-free so scripts/test-dev can drive it.
+_build_ldflags() {
+  local name="$1"
+  local sha="$2"
+  local pkg
+  case "$name" in
+    fishhawkd|fishhawk-mcp|fishhawk-mcp-shim) pkg="github.com/kuhlman-labs/fishhawk/backend/internal/version" ;;
+    fishhawk-runner)        pkg="github.com/kuhlman-labs/fishhawk/runner/internal/version" ;;
+    fishhawk)               pkg="github.com/kuhlman-labs/fishhawk/cli/internal/version" ;;
+    *)                      return 1 ;;
+  esac
+  print -r -- "-X ${pkg}.GitSHA=${sha}"
+}
+
+# Impure: the short HEAD SHA with a -dirty suffix on a dirty tree, degrading
+# to "unknown" (with a warning) when git fails. Callers cache the result in
+# DEV_GIT_SHA so an up/reload pass runs git once, not once per binary.
+_dev_git_sha() {
+  local sha porcelain
+  if ! sha="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null)"; then
+    print -u2 "warning: git rev-parse HEAD failed — stamping GitSHA=unknown"
+    print -r -- "unknown"
+    return
+  fi
+  porcelain="$(git -C "${REPO_ROOT}" status --porcelain 2>/dev/null || true)"
+  _sha_with_dirty "$sha" "$porcelain"
+}
+
+# Per-pass GitSHA cache for _build_binary (set on first build of the pass).
+DEV_GIT_SHA=""
+
+# Build one binary. Returns 1 (skipped) when source dir is absent; exits 1 on
+# build failure; returns 0 and prints a status line on success.
+_build_binary() {
+  local name="$1"
+  local trigger="$2"
+  typeset -A src_paths
+  src_paths=(
+    fishhawkd         "./backend/cmd/fishhawkd/"
+    fishhawk-mcp      "./backend/cmd/fishhawk-mcp/"
+    fishhawk-mcp-shim "./backend/cmd/fishhawk-mcp-shim/"
+    fishhawk-runner   "./runner/cmd/fishhawk-runner/"
+    fishhawk          "./cli/cmd/fishhawk/"
+  )
+  local src="${src_paths[$name]}"
+  local src_dir="${REPO_ROOT}/${src#./}"
+
+  if [[ ! -d "$src_dir" ]]; then
+    print "warning: ${name}: source directory ${src} not found — skipping"
+    return 1
+  fi
+
+  if [[ -z "$DEV_GIT_SHA" ]]; then
+    DEV_GIT_SHA="$(_dev_git_sha)"
+  fi
+  (cd "${REPO_ROOT}" && go build -ldflags "$(_build_ldflags "$name" "$DEV_GIT_SHA")" -o "bin/${name}" "${src}") || exit 1
+
+  case "$trigger" in
+    __baseline__) print "${name}: rebuilt (baseline)" ;;
+    __all__)      print "${name}: rebuilt (--all)" ;;
+    *)            print "${name}: rebuilt (triggered by ${trigger})" ;;
+  esac
+}
+
+# Pure path matcher: returns 0 if any line of the newline-delimited changed-file
+# text in $1 matches a rebuild-matrix glob that routes to fishhawk-mcp, else 1.
+# Reuses the exact glob set _detect_rebuild_set uses for fishhawk-mcp — the
+# shared-lib case (backend/internal/plan|spec, line ~71) plus the mcp-cmd case
+# (backend/cmd/fishhawk-mcp, line ~81). If those matrix globs change, this must
+# move with them. Git-free so scripts/test-dev can drive it with crafted input.
+_diff_touches_mcp() {
+  local diff_text="$1"
+  local f
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    case "$f" in
+      backend/cmd/fishhawk-mcp/*|backend/internal/plan/*|backend/internal/spec/*)
+        return 0
+        ;;
+    esac
+  done <<< "$diff_text"
+  return 1
+}
+
+# Pure path matcher: returns 0 if any line of the newline-delimited changed-file
+# text in $1 matches the rebuild-matrix glob that routes to fishhawk-mcp-shim,
+# else 1. Mirrors _diff_touches_mcp's shape but tracks ONLY the shim's own
+# trigger glob (`backend/cmd/fishhawk-mcp-shim/*`) — the shim deliberately does
+# not join the shared-lib case, so a plan/spec edit does not fire the shim
+# banner. Cross-glob non-collision holds both directions: the literal `/` after
+# `fishhawk-mcp` keeps _diff_touches_mcp's glob off shim paths and this glob off
+# plain-mcp paths. If the matrix shim glob changes, this must move with it.
+# Git-free so scripts/test-dev can drive it with crafted input.
+_diff_touches_shim() {
+  local diff_text="$1"
+  local f
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    case "$f" in
+      backend/cmd/fishhawk-mcp-shim/*)
+        return 0
+        ;;
+    esac
+  done <<< "$diff_text"
+  return 1
+}
+
+# Pure: extract the integer MAJOR component of the `version:` line from raw
+# `.fishhawk/workflows.yaml` text. Echoes the major (the substring before the
+# first '.', with surrounding quotes/whitespace stripped) or nothing when no
+# `version:` line is present. Git-free so scripts/test-dev can drive it with
+# crafted input, mirroring _diff_touches_mcp. Used by _workflow_major_changed
+# to fire the reconnect banner on a schema-MAJOR bump (#1422) — the exact state
+# change that requires the live MCP server to support the new major.
+_extract_workflow_version_major() {
+  local spec_text="$1"
+  local line
+  line="$(print -r -- "$spec_text" | grep -E '^[[:space:]]*version:' | head -n 1)"
+  if [[ -z "$line" ]]; then
+    return 0
+  fi
+  # Take everything after the first colon, strip quotes and whitespace.
+  local val="${line#*:}"
+  val="${val//\"/}"
+  val="${val//\'/}"
+  val="${val//[[:space:]]/}"
+  if [[ -z "$val" ]]; then
+    return 0
+  fi
+  # Major is the substring before the first '.' (or the whole value if none).
+  print -r -- "${val%%.*}"
+}
+
+# Pure: compare the workflow-spec version MAJOR between two raw spec texts.
+# Echoes 1 when the major changed (fire the reconnect banner) or 0 when it did
+# not. A schema-MAJOR bump (e.g. version "0.7" -> "1.0", #1419) is precisely the
+# state that breaks the loop until the live fishhawk-mcp is reconnected (#1422),
+# independent of the merge-aware diff window that today suppresses the banner.
+# Exactly-one-side-present (first introduction / removal of the version line)
+# echoes 1 conservatively; both-empty echoes 0.
+_workflow_major_changed() {
+  local old_text="$1"
+  local new_text="$2"
+  local old_major new_major
+  old_major="$(_extract_workflow_version_major "$old_text")"
+  new_major="$(_extract_workflow_version_major "$new_text")"
+  if [[ -z "$old_major" && -z "$new_major" ]]; then
+    print 0
+    return
+  fi
+  if [[ "$old_major" == "$new_major" ]]; then
+    print 0
+  else
+    print 1
+  fi
+}
+
+# Pure decision helper for the MCP reconnect banner — extracted so the
+# branch logic is hermetically testable. The caller runs the git diff and
+# passes the result in. Echoes 1 (fire the banner) or 0 (stay quiet).
+# Args: <mcp_rebuilt 0|1> <force_all 0|1> <reflog_ok 0|1> <merge_diff_text> [<workflow_major_changed 0|1>]
+#   - workflow major changed       -> 1 (#1422: a schema-major bump requires the
+#                                        live MCP to support the new major; fires
+#                                        even on a plain `up` that did not rebuild
+#                                        mcp, BEFORE the mcp-not-rebuilt return)
+#   - mcp not rebuilt              -> 0
+#   - rebuilt under --all, reflog ok -> consult merge diff (touches mcp ? 1 : 0)
+#   - rebuilt under --all, no reflog -> 1 (safe fallback; never a silent stale mcp)
+#   - rebuilt under a branch-diff up -> 1 (rebuilt_list membership already means
+#                                          mcp source differs from main)
+_decide_mcp_signal() {
+  local mcp_rebuilt="$1"
+  local force_all="$2"
+  local reflog_ok="$3"
+  local merge_diff="$4"
+  local workflow_major_changed="${5:-0}"
+
+  # A schema-MAJOR bump (#1422) forces the banner even when mcp was not rebuilt
+  # and even when the merge diff misses mcp source: the LIVE stdio MCP server
+  # validates the spec locally, so a new major it doesn't recognize breaks every
+  # start_run until the operator reconnects. This OR is BEFORE the
+  # mcp-not-rebuilt early return on purpose.
+  if (( workflow_major_changed )); then
+    print 1
+    return
+  fi
+
+  if (( ! mcp_rebuilt )); then
+    print 0
+    return
+  fi
+
+  if (( force_all )); then
+    if (( reflog_ok )); then
+      if _diff_touches_mcp "$merge_diff"; then
+        print 1
+      else
+        print 0
+      fi
+    else
+      print 1
+    fi
+    return
+  fi
+
+  print 1
+}
+
+# Pure decision helper for the fishhawk-mcp-shim rebuild banner (ADR-060 /
+# #1922) — mirrors _decide_mcp_signal's rebuild ladder MINUS the schema-major
+# fold (a schema-major bump is handled by _select_mcp_banner's precedence, not
+# the per-binary signal). Echoes 1 (the shim binary changed this run) or 0.
+# Args: <shim_rebuilt 0|1> <force_all 0|1> <reflog_ok 0|1> <merge_diff_text>
+#   - shim not rebuilt               -> 0
+#   - rebuilt under --all, reflog ok -> consult merge diff (touches shim ? 1 : 0)
+#   - rebuilt under --all, no reflog -> 1 (safe fallback; never a silent stale shim)
+#   - rebuilt under a branch-diff up -> 1 (rebuilt_list membership already means
+#                                          shim source differs from main)
+_decide_shim_signal() {
+  local shim_rebuilt="$1"
+  local force_all="$2"
+  local reflog_ok="$3"
+  local merge_diff="$4"
+
+  if (( ! shim_rebuilt )); then
+    print 0
+    return
+  fi
+
+  if (( force_all )); then
+    if (( reflog_ok )); then
+      if _diff_touches_shim "$merge_diff"; then
+        print 1
+      else
+        print 0
+      fi
+    else
+      print 1
+    fi
+    return
+  fi
+
+  print 1
+}
+
+# Pure: decide whether the fishhawk-mcp-shim is the registered MCP server.
+# Args: <override_value> <registration_text>
+#   - override '1'/'true'  -> 1 (explicit operator assertion, wins)
+#   - override '0'/'false' -> 0
+#   - empty override       -> 1 iff registration_text contains 'fishhawk-mcp-shim',
+#                             else 0 (absent/errored `claude mcp get` yields empty
+#                             text -> 0, which keeps the manual reconnect banner —
+#                             the fail-safe direction).
+# Git/CLI-free so scripts/test-dev can drive every branch with crafted input.
+_shim_registered_from() {
+  local override="$1"
+  local reg_text="$2"
+  case "$override" in
+    1|true)  print 1; return ;;
+    0|false) print 0; return ;;
+  esac
+  if [[ "$reg_text" == *fishhawk-mcp-shim* ]]; then
+    print 1
+  else
+    print 0
+  fi
+}
+
+# Impure: is the shim registered as the MCP server this session? An explicit
+# FISHHAWK_MCP_SHIM_REGISTERED override (sourced from .env before the banner
+# decision) wins; otherwise, when the `claude` CLI is present, best-effort match
+# `claude mcp get fishhawk` output for the shim binary. The lookup is guarded
+# (command -v + if-condition capture, set -e safe); an absent CLI or a non-zero
+# lookup degrades to empty text -> not-registered, preserving the manual banner.
+_detect_shim_registered() {
+  local override="${FISHHAWK_MCP_SHIM_REGISTERED:-}"
+  local reg_text=""
+  if [[ -z "$override" ]] && command -v claude &>/dev/null; then
+    if ! reg_text="$(claude mcp get fishhawk 2>/dev/null)"; then reg_text=""; fi
+  fi
+  _shim_registered_from "$override" "$reg_text"
+}
+
+# Pure: map the four MCP-activation inputs to exactly one banner kind, in fixed
+# precedence order. Args:
+#   <schema_major 0|1> <shim_signal 0|1> <mcp_signal 0|1> <shim_registered 0|1>
+#   1. schema_major — a workflow-spec MAJOR bump (#1422) breaks every start_run
+#      against the live server's stale embedded schema, regardless of transport;
+#      unconditional and first.
+#   2. shim_rebuilt — the shim binary itself changed. The shim swaps its CHILD,
+#      not itself, so a shim-binary change still needs one manual /mcp (a
+#      reconnect also covers any simultaneous mcp change).
+#   3. reconnect — mcp changed and the shim is NOT registered: the existing
+#      manual-reconnect banner.
+#   4. auto_swap — mcp changed and the shim IS registered: the registered shim
+#      hot-swaps the rebuilt child automatically; a one-line verifiable note.
+#   5. none — nothing MCP-relevant changed.
+_select_mcp_banner() {
+  local schema_major="$1"
+  local shim_signal="$2"
+  local mcp_signal="$3"
+  local shim_registered="$4"
+
+  if (( schema_major )); then print "schema_major"; return; fi
+  if (( shim_signal )); then print "shim_rebuilt"; return; fi
+  if (( mcp_signal )); then
+    if (( shim_registered )); then
+      print "auto_swap"
+    else
+      print "reconnect"
+    fi
+    return
+  fi
+  print "none"
+}
+
+# Emits the MCP-activation signal — must be the LAST thing printed by up/reload
+# so it is unmissable. Arg 1: the banner KIND from _select_mcp_banner
+# (schema_major | shim_rebuilt | reconnect | auto_swap | none). scripts/dev
+# cannot restart the MCP server (the Claude Code harness owns that process), so
+# on a change that leaves the live server stale the only lever is to tell the
+# operator, unmissably, what manual action is required — EXCEPT the auto_swap
+# case, where a registered fishhawk-mcp-shim refreshes the child with no /mcp.
+_signal_mcp_activation() {
+  local kind="${1:-none}"
+  case "$kind" in
+    schema_major)
+      print ""
+      print "################################################################"
+      print "  ACTION REQUIRED: the .fishhawk/workflows.yaml schema MAJOR"
+      print "  changed in this pull (#1422)."
+      print ""
+      print "  The LIVE fishhawk-mcp validates the spec locally. Until you"
+      print "  reconnect, every fishhawk_start_run will fail against the new"
+      print "  major. scripts/dev cannot restart the MCP server — the Claude"
+      print "  Code harness owns that process. Run /mcp to reconnect NOW, or"
+      print "  the loop stays broken in this session."
+      print "################################################################"
+      ;;
+    shim_rebuilt)
+      print ""
+      print "================================================================"
+      print "  ACTION REQUIRED: bin/fishhawk-mcp-shim was rebuilt this run."
+      print ""
+      print "  The shim hot-swaps its CHILD, but a change to the shim binary"
+      print "  itself is owned by the Claude Code harness — scripts/dev cannot"
+      print "  restart it. Run /mcp to reconnect, or the rebuilt"
+      print "  fishhawk-mcp-shim stays inert in this session."
+      print "================================================================"
+      ;;
+    reconnect)
+      print ""
+      print "================================================================"
+      print "  ACTION REQUIRED: bin/fishhawk-mcp was rebuilt this run."
+      print ""
+      print "  scripts/dev cannot restart the MCP server — the Claude Code"
+      print "  harness owns that process. Run /mcp to reconnect, or the"
+      print "  rebuilt fishhawk-mcp binary stays inert in this session."
+      print ""
+      print "  (Register the fishhawk-mcp-shim to auto-swap rebuilds — see"
+      print "  backend/cmd/fishhawk-mcp-shim/README.md.)"
+      print "================================================================"
+      ;;
+    auto_swap)
+      print "bin/fishhawk-mcp rebuilt; the registered fishhawk-mcp-shim hot-swaps it automatically — no /mcp needed. Verify via a version-returning tool call reflecting the new GitSHA (#1007)."
+      ;;
+    none|*)
+      print "no MCP reconnect needed (bin/fishhawk-mcp unchanged)"
+      ;;
+  esac
+}
+
+# Pure: classify one operator worktree from precomputed git facts. Echoes exactly
+# one of dirty|merged|active|detached in fixed precedence:
+#   dirty    — porcelain non-empty (uncommitted changes); NEVER touched, whatever
+#              the merge state, so this wins FIRST.
+#   detached — empty branch (detached HEAD): no branch to test for merge, skip.
+#   merged   — clean, on a branch that IS an ancestor of the base ref.
+#   active   — clean, on a branch that is NOT merged.
+# Git-free so scripts/test-dev can drive every branch with crafted input,
+# mirroring _sha_with_dirty / _decide_mcp_signal.
+# Args: <porcelain_text> <is_merged 0|1> <branch_or_empty>
+_classify_worktree() {
+  local porcelain="$1"
+  local is_merged="$2"
+  local branch="$3"
+  if [[ -n "$porcelain" ]]; then
+    print -r -- dirty
+    return
+  fi
+  if [[ -z "$branch" ]]; then
+    print -r -- detached
+    return
+  fi
+  if (( is_merged )); then
+    print -r -- merged
+  else
+    print -r -- active
+  fi
+}
+
+# Impure: the repo's SHARED git common dir, absolutized against REPO_ROOT the way
+# the runner's worktreesDir (runner/cmd/fishhawk-runner/worktree.go) normalizes
+# it — git emits --git-common-dir relative (".git") for a normal checkout and
+# absolute for a linked worktree. REPO_ROOT is the WORKTREE root when scripts/dev
+# runs from a linked worktree, so both the stale-worktree scan and the litter
+# sweep key off THIS shared dir, not REPO_ROOT. Returns 1 (silence) when git
+# can't resolve it.
+_git_common_dir() {
+  local common
+  if ! common="$(git -C "${REPO_ROOT}" rev-parse --git-common-dir 2>/dev/null)"; then
+    return 1
+  fi
+  if [[ -z "$common" ]]; then
+    return 1
+  fi
+  if [[ "$common" != /* ]]; then
+    common="${REPO_ROOT}/${common}"
+  fi
+  print -r -- "$common"
+}
+
+# Impure: the main checkout root — the parent of the shared git dir. This is the
+# operator's primary checkout even when scripts/dev runs from a linked worktree,
+# so .claude/worktrees (an operator-checkout sibling) is resolved here.
+_main_repo_root() {
+  local common
+  if ! common="$(_git_common_dir)"; then
+    return 1
+  fi
+  print -r -- "${common:h}"
+}
+
+# Impure: the shared fishhawk-worktrees dir (runner-owned run-* litter root),
+# under the shared git dir. Returns 1 when git can't resolve it.
+_shared_worktrees_dir() {
+  local common
+  if ! common="$(_git_common_dir)"; then
+    return 1
+  fi
+  print -r -- "${common}/fishhawk-worktrees"
+}
+
+# Impure: classify every operator worktree under <worktrees_dir> against
+# <base_ref> (typically origin/main). Emits one `<classification>\t<path>` line
+# per checkout; an absent/empty dir is a clean no-op (the *(N/) qualifier). Every
+# git call is a tested if-condition so the pass can NEVER abort a set -e caller
+# (#631). Args: <worktrees_dir> <base_ref>
+_scan_operator_worktrees() {
+  local wt_dir="$1"
+  local base_ref="$2"
+  local d branch porcelain is_merged class
+  for d in "$wt_dir"/*(N/); do
+    branch=""
+    if ! branch="$(git -C "$d" symbolic-ref --short HEAD 2>/dev/null)"; then
+      branch=""
+    fi
+    porcelain=""
+    if ! porcelain="$(git -C "$d" status --porcelain 2>/dev/null)"; then
+      porcelain=""
+    fi
+    is_merged=0
+    if [[ -n "$branch" ]] && git -C "$d" merge-base --is-ancestor "$branch" "$base_ref" 2>/dev/null; then
+      is_merged=1
+    fi
+    class="$(_classify_worktree "$porcelain" "$is_merged" "$branch")"
+    print -r -- "${class}"$'\t'"${d}"
+  done
+}
+
+# Non-fatal: warn when any operator worktree under the main checkout's
+# .claude/worktrees is a merged-into-origin/main leftover — a session launched
+# from such a stale checkout can contaminate a run base (#1866). Strictly
+# advisory: git absent, origin/main unresolvable, or a missing worktrees dir all
+# degrade to SILENCE. Every command is in a tested context so the pass can never
+# abort cmd_up under set -e; reload/post-merge inherit it through cmd_up.
+_warn_stale_worktrees() {
+  local base_ref="origin/main"
+  if ! command -v git >/dev/null 2>&1; then
+    return 0
+  fi
+  local root
+  if ! root="$(_main_repo_root)"; then
+    return 0
+  fi
+  local wt_dir="${root}/.claude/worktrees"
+  if [[ ! -d "$wt_dir" ]]; then
+    return 0
+  fi
+  # origin/main must resolve, or merged-ness can't be judged.
+  if ! git -C "${REPO_ROOT}" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null 2>&1; then
+    return 0
+  fi
+  # NB: use wtpath, NOT `path` — a lowercase `path` is zsh's special array tied
+  # to $PATH; `read -r class path` would corrupt the command search path.
+  local scan class wtpath
+  local -a stale
+  stale=()
+  scan="$(_scan_operator_worktrees "$wt_dir" "$base_ref")"
+  while IFS=$'\t' read -r class wtpath; do
+    if [[ -z "$wtpath" ]]; then continue; fi
+    if [[ "$class" == merged ]]; then stale+=("$wtpath"); fi
+  done <<< "$scan"
+  if (( ${#stale} )); then
+    print -u2 ""
+    print -u2 "warning: ${#stale} merged operator worktree(s) under .claude/worktrees are stale leftovers:"
+    for wtpath in "${stale[@]}"; do
+      print -u2 "  ${wtpath}"
+    done
+    print -u2 "  a session launched from one can contaminate a run base (#1866); run 'scripts/dev sweep' to remove them."
+  fi
+  return 0
+}
+
+# Impure: prune aged run/tmp litter. Two roots:
+#   (1) <worktrees_dir>/run-* — runner-owned checkouts older than <days> whose
+#       cleanliness is POSITIVELY established. Fail-closed on a data-deleting
+#       path (#1917 review): a run worktree is removed ONLY when `git status`
+#       succeeds AND is empty; a status FAILURE (broken gitdir link after an
+#       out-of-band `git worktree prune`, transient git/fs error) or a non-empty
+#       status leaves the dir in place — never rm -rf'd — protecting a dirty or
+#       plausibly-live run. Removal is `git worktree remove` WITHOUT --force, so
+#       git re-checks cleanliness atomically at removal time and REFUSES a run
+#       that turned dirty in the check->remove window (closing the TOCTOU); a
+#       refusal leaves the dir for the next sweep. One `git worktree prune` at
+#       the end reaps the admin entries; plus aged run-*.runid files.
+#   (2) <tmp_dir> keyed sidecars older than <days> — plain files only (the
+#       fishhawk-acceptance-evidence DIRECTORY is never matched), each glob
+#       requiring a dash after the prefix so the legacy fixed-slot transports
+#       (fishhawk-plan.json / fishhawk-pr.md / fishhawk-acceptance.json) are
+#       never touched.
+# dry_run=1 lists candidates without removing. Directory args are parameterized
+# (defaulting to the real roots) so scripts/test-dev drives it against fixtures.
+# Args: <days> <dry_run 0|1> [worktrees_dir] [tmp_dir]
+_prune_aged_artifacts() {
+  local days="$1"
+  local dry_run="$2"
+  local wt_dir="${3:-}"
+  local tmp_dir="${4:-/tmp}"
+  if [[ -z "$wt_dir" ]]; then
+    wt_dir="$(_shared_worktrees_dir 2>/dev/null)" || wt_dir=""
+  fi
+
+  # (1) aged run worktrees + runid files under the shared git dir.
+  if [[ -n "$wt_dir" && -d "$wt_dir" ]]; then
+    local rd status_out rf
+    for rd in "$wt_dir"/run-*(N/m+${days}); do
+      # Fail CLOSED: only a run worktree whose cleanliness is POSITIVELY
+      # established is a removal candidate. A status FAILURE (broken gitdir
+      # link, transient git/fs error) leaves the dir in place rather than
+      # rm -rf'ing possibly-uncommitted work (#1917 review).
+      if ! status_out="$(git -C "$rd" status --porcelain 2>/dev/null)"; then
+        print -u2 "skip: run worktree cleanliness unverifiable, left in place: $rd"
+        continue
+      fi
+      if [[ -n "$status_out" ]]; then continue; fi
+      if (( dry_run )); then
+        print "would remove run worktree: $rd"
+        continue
+      fi
+      # No --force: git re-checks cleanliness atomically at removal time, so a
+      # run that turned dirty in the check->remove window is REFUSED (TOCTOU
+      # closed), not force-removed. A refusal leaves the dir for the next sweep.
+      if git -C "${REPO_ROOT}" worktree remove "$rd" 2>/dev/null; then
+        print "removed run worktree: $rd"
+      else
+        print -u2 "warning: could not remove run worktree (left in place): $rd"
+      fi
+    done
+    for rf in "$wt_dir"/run-*.runid(N.m+${days}); do
+      if (( dry_run )); then
+        print "would remove runid file: $rf"
+      else
+        rm -f "$rf" && print "removed runid file: $rf"
+      fi
+    done
+    if (( ! dry_run )); then
+      git -C "${REPO_ROOT}" worktree prune 2>/dev/null || true
+    fi
+  fi
+
+  # (2) aged keyed /tmp sidecars — plain-file qualifier (.), dash-keyed globs.
+  local f
+  for f in \
+    "$tmp_dir"/fishhawk-scope-*-*.json(N.m+${days}) \
+    "$tmp_dir"/fishhawk-scope-justifications-*-*.json(N.m+${days}) \
+    "$tmp_dir"/fishhawk-acceptance-*-*.json(N.m+${days}) \
+    "$tmp_dir"/fishhawk-pr-*-*.md(N.m+${days}) \
+    "$tmp_dir"/fishhawk-prompt-*.txt(N.m+${days}); do
+    if (( dry_run )); then
+      print "would remove tmp sidecar: $f"
+    else
+      rm -f "$f" && print "removed tmp sidecar: $f"
+    fi
+  done
+  return 0
+}
+
+cmd_up() {
+  print "up: starting"
+  _warn_stale_worktrees || true
+  local force_all=0
+  local start_deps=0
+  for arg in "$@"; do
+    if [[ "$arg" == "--all" ]]; then force_all=1; fi
+    if [[ "$arg" == "--start-deps" ]]; then start_deps=1; fi
+  done
+
+  # Idempotency: bail if already running
+  if [[ -f "$PID_FILE" ]]; then
+    local existing_pid
+    existing_pid="$(cat "$PID_FILE")"
+    if kill -0 "$existing_pid" 2>/dev/null; then
+      print "fishhawkd already running (pid ${existing_pid})"
+      return 0
+    fi
+    rm -f "$PID_FILE"
+  fi
+
+  # Logs directory
+  mkdir -p "$LOG_DIR"
+
+  # Environment
+  if [[ -f "${REPO_ROOT}/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/.env"
+    set +a
+  else
+    print "warning: .env not found — using current shell environment"
+  fi
+
+  # Pre-spawn port preflight (#965): a listener already on the fishhawkd port
+  # means the spawn below would bind-fail and die while the squatter keeps
+  # answering /healthz — the false-success shape. Fail loud, naming each
+  # squatting pid and its command, before any further work. Runs after the
+  # .env load so FISHHAWKD_ADDR overrides are in effect.
+  local hport
+  hport="$(_healthz_port)"
+  if command -v lsof &>/dev/null; then
+    local squatters=""
+    if ! squatters="$(_port_listeners "$hport")"; then squatters=""; fi
+    if [[ -n "$squatters" ]]; then
+      local spid scomm sdesc=""
+      while IFS= read -r spid; do
+        if [[ -z "$spid" ]]; then continue; fi
+        scomm="?"
+        if ! scomm="$(ps -p "$spid" -o comm= 2>/dev/null)"; then scomm="?"; fi
+        sdesc+="pid ${spid} (${scomm:t}) "
+      done <<< "$squatters"
+      _die "port ${hport} already has a listener: ${sdesc}— run 'scripts/dev down', or kill the pid, then retry"
+    fi
+  else
+    print "warning: lsof not found — skipping port preflight and listener-identity check (degraded)"
+  fi
+
+  # TCC preflight (macOS Full Disk Access)
+  if ! stat -- "${REPO_ROOT}/README.md" >/dev/null 2>/tmp/_dev_stat_err; then
+    if grep -q 'Operation not permitted' /tmp/_dev_stat_err 2>/dev/null; then
+      _die "no read access to the repo — grant Claude Code Full Disk Access in System Settings > Privacy & Security > Full Disk Access, then restart Claude Code"
+    fi
+  fi
+
+  # Docker daemon preflight
+  if ! docker info &>/dev/null 2>&1; then
+    _die 'Docker daemon not running — run "open -a Docker" and wait ~20s, then retry'
+  fi
+
+  # Containers preflight — check each independently, but run docker compose up -d at most once.
+  local pg_running=0 minio_running=0
+  if [[ -n "$(docker ps --filter 'name=^/fishhawk-postgres$' --format '{{.Names}}')" ]]; then pg_running=1; fi
+  if [[ -n "$(docker ps --filter 'name=^/fishhawk-minio$' --format '{{.Names}}')" ]]; then minio_running=1; fi
+
+  if (( !pg_running || !minio_running )); then
+    if (( start_deps )); then
+      print "starting containers..."
+      docker compose up -d
+      local i=0
+      while (( i < 30 )); do
+        _pg_ready && _minio_ready && break
+        sleep 2
+        (( ++i ))   # pre-increment; post-increment returns 1 at i==0 → set -e abort (#631)
+      done
+      _pg_ready || _die "postgres did not become ready within 60s — check: docker logs fishhawk-postgres"
+      _minio_ready || _die "minio did not become ready within 60s — check: docker logs fishhawk-minio"
+      print "postgres: ready"
+      print "minio: ready"
+    else
+      _die 'postgres/minio containers not up — run "docker compose up -d", then retry (or pass --start-deps)'
+    fi
+  else
+    print "postgres: running"
+    print "minio: running"
+  fi
+
+  # Build
+  print "building binaries..."
+  mkdir -p "${REPO_ROOT}/bin"
+
+  typeset -gA rebuild_set
+
+  if (( force_all )); then
+    rebuild_set=(
+      fishhawkd         __all__
+      fishhawk-mcp      __all__
+      fishhawk-mcp-shim __all__
+      fishhawk-runner   __all__
+      fishhawk          __all__
+    )
+  else
+    _detect_rebuild_set
+  fi
+
+  local -a rebuilt_list=()
+  local binary
+  for binary in fishhawkd fishhawk-mcp fishhawk-mcp-shim fishhawk-runner fishhawk; do
+    if [[ -n "${rebuild_set[$binary]:-}" ]]; then
+      if _build_binary "$binary" "${rebuild_set[$binary]}"; then
+        rebuilt_list+=("$binary")
+      fi
+    fi
+  done
+
+  local count=${#rebuilt_list[@]}
+  if (( count > 0 )); then
+    print "rebuilt ${count} of 5 binaries: ${(j:, :)rebuilt_list}"
+  else
+    print "rebuilt 0 of 5 binaries (nothing changed)"
+  fi
+
+  # Detect whether fishhawk-mcp was rebuilt off the existing rebuilt_list — no
+  # second detection mechanism. The (Ie) subscript flags return the matching
+  # index (>0) or 0 when absent.
+  local mcp_rebuilt=0
+  if (( ${rebuilt_list[(Ie)fishhawk-mcp]} )); then
+    mcp_rebuilt=1
+  fi
+
+  # Decide the reconnect banner. Under --all (reload), fishhawk-mcp ALWAYS
+  # rebuilds, so rebuilt_list membership is uninformative — keying the nag off it
+  # would fire on every post-merge reload even when the merge never touched the
+  # MCP server. Consult the pull's merge-aware diff (HEAD@{1}..HEAD) and fire only
+  # when it actually touched fishhawk-mcp source. Quote 'HEAD@{1}' so zsh leaves
+  # the brace literal; run the git call as an if-condition so set -e is suppressed
+  # and an unresolvable reflog (fresh clone / detached HEAD) branches to the safe
+  # fallback (fire the banner) rather than aborting cmd_up.
+  local reflog_ok=0 merge_diff=""
+  if merge_diff="$(git diff --name-only 'HEAD@{1}' HEAD 2>/dev/null)"; then
+    reflog_ok=1
+  fi
+
+  # Schema-MAJOR bump detection (#1422): a `.fishhawk/workflows.yaml` version
+  # MAJOR change breaks every fishhawk_start_run because the live stdio MCP
+  # validates the spec locally on the (now stale) binary. This is independent of
+  # the mcp-rebuild / merge-diff signal above — a plain `up` that rebuilt nothing
+  # still needs a reconnect when the pulled spec's major moved. Read the pre-pull
+  # and post-pull spec text via git show; each as an if-condition so a missing
+  # file / unresolvable reflog branches to empty text (treated as no-version)
+  # rather than aborting cmd_up under set -e.
+  local old_spec_text="" new_spec_text=""
+  if ! old_spec_text="$(git show 'HEAD@{1}:.fishhawk/workflows.yaml' 2>/dev/null)"; then old_spec_text=""; fi
+  if ! new_spec_text="$(git show 'HEAD:.fishhawk/workflows.yaml' 2>/dev/null)"; then new_spec_text=""; fi
+  local workflow_major_changed
+  workflow_major_changed="$(_workflow_major_changed "$old_spec_text" "$new_spec_text")"
+
+  # The pure mcp-source signal: pass workflow_major_changed=0 so _decide_mcp_signal
+  # reports ONLY whether fishhawk-mcp itself changed. The schema-major bump is
+  # folded back in by _select_mcp_banner's schema_major precedence below, so the
+  # existing _decide_mcp_signal contract (and its tests) stay untouched.
+  local mcp_signal
+  mcp_signal="$(_decide_mcp_signal "$mcp_rebuilt" "$force_all" "$reflog_ok" "$merge_diff" 0)"
+
+  # Shim rebuild signal (ADR-060 / #1922): membership off the same rebuilt_list,
+  # then _decide_shim_signal applies the same reflog/merge-diff ladder minus the
+  # schema-major fold.
+  local shim_rebuilt=0
+  if (( ${rebuilt_list[(Ie)fishhawk-mcp-shim]} )); then
+    shim_rebuilt=1
+  fi
+  local shim_signal
+  shim_signal="$(_decide_shim_signal "$shim_rebuilt" "$force_all" "$reflog_ok" "$merge_diff")"
+
+  # Is the shim the registered MCP server? An .env override (sourced above at the
+  # top of cmd_up) wins over a best-effort `claude mcp get fishhawk` probe; an
+  # absent/errored CLI degrades to not-registered, keeping the manual banner.
+  local shim_registered
+  shim_registered="$(_detect_shim_registered)"
+
+  # Exactly one banner kind (schema_major | shim_rebuilt | reconnect | auto_swap
+  # | none), in fixed precedence.
+  local mcp_banner_kind
+  mcp_banner_kind="$(_select_mcp_banner "$workflow_major_changed" "$shim_signal" "$mcp_signal" "$shim_registered")"
+
+  # Migrate
+  print "applying migrations..."
+  "$BIN" migrate up
+
+  # Spawn. The per-spawn start nonce (#1018) is handed to the child via
+  # FISHHAWKD_START_NONCE (env-prefix form scopes it to the child only) and
+  # persisted to NONCE_FILE so cmd_down's port fallback can later prove a
+  # stale listener is ours.
+  mkdir -p "${REPO_ROOT}/.fishhawk"
+  local start_nonce
+  start_nonce="$(_generate_start_nonce)"
+  print "$start_nonce" > "$NONCE_FILE"
+  # --enable-child-completion-sweeper (#1238): the 60s fan-in backstop is OFF
+  # by default in fishhawkd ("dev-loop posture"), so on the local stack a
+  # decomposed parent whose children all settle would stay parked in
+  # awaiting_children with no consolidated branch/PR. Re-enable it here so the
+  # local runner completes decompositions automatically; scripts/test-dev
+  # body-greps for this flag so a future edit can't silently drop it.
+  FISHHAWKD_START_NONCE="$start_nonce" "${BIN}" serve --enable-child-completion-sweeper >> "$LOG_FILE" 2>&1 &
+  local pid=$!
+  disown
+  print "$pid" > "$PID_FILE"
+  _clean_stray_pid_files "${PID_FILE:h}"
+  _clean_stray_nonce_files "${PID_FILE:h}"
+
+  # Readiness gate: the spawn above is fire-and-forget — without confirming the
+  # process is alive and listening, a silent no-op reads as a false 'started'
+  # and only surfaces later as 'connection refused'. Poll /healthz; on timeout
+  # or spawn-then-die, fail loud (log tail + non-zero exit) so reload surfaces it.
+  if ! _await_healthz "$pid" "$(_healthz_url)" 10; then
+    print -u2 "error: fishhawkd did not become healthy within 10s"
+    print -u2 "last ${LOG_FILE} lines:"
+    tail -n 15 "$LOG_FILE" >&2
+    rm -f "$PID_FILE" "$NONCE_FILE"
+    exit 1
+  fi
+
+  # Listener-identity check: the gate above proves the port answers and the
+  # spawned pid is alive — not that the spawned pid IS the listener. Primary
+  # proof is the start_nonce round-trip (#1018), which survives OS pid reuse;
+  # a body without the field (pre-nonce binary) degrades with a warning to the
+  # #965 pid comparison (_verify_listener_identity). A mismatch or unreachable
+  # /healthz fails loud per the #628 contract.
+  local nonce_rc=0
+  if _verify_healthz_nonce "$(_healthz_url)" "$start_nonce" "$LOG_FILE"; then
+    nonce_rc=0
+  else
+    nonce_rc=$?
+  fi
+  if (( nonce_rc == 0 )); then
+    print "listener identity nonce-verified (start_nonce round-trip, #1018)"
+  elif (( nonce_rc == 2 )); then
+    print "warning: /healthz body carries no start_nonce (pre-#1018 fishhawkd binary?) — degrading to the #965 pid identity check"
+    if ! _verify_listener_identity "$pid" "$hport" "$LOG_FILE"; then
+      kill "$pid" 2>/dev/null || true
+      rm -f "$PID_FILE" "$NONCE_FILE"
+      exit 1
+    fi
+  else
+    kill "$pid" 2>/dev/null || true
+    rm -f "$PID_FILE" "$NONCE_FILE"
+    exit 1
+  fi
+
+  print "fishhawkd started (pid ${pid}) — logs: ${LOG_FILE}"
+
+  # Last line(s): tell the operator what MCP-activation step (if any) this run
+  # requires. The kind selects among the schema-major banner (#1422), the
+  # distinct shim-rebuilt banner, the plain mcp reconnect banner, the one-line
+  # auto-swap note (registered shim, ADR-060 / #1922), or the no-op line.
+  _signal_mcp_activation "$mcp_banner_kind"
+}
+
+cmd_down() {
+  # .env parity with up (guarded): FISHHAWKD_ADDR may be set only in .env, and
+  # the port fallback below must check the same port up's gate derives.
+  if [[ -f "${REPO_ROOT}/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/.env"
+    set +a
+  fi
+
+  # The missing-pid-file and already-stopped paths no longer return success
+  # immediately — every path falls through to the port fallback below, so
+  # 'down succeeded but a daemon still serves the port' is impossible (#965).
+  if [[ ! -f "$PID_FILE" ]]; then
+    print "fishhawkd is not running (no pid file)"
+  else
+    local pid
+    pid="$(cat "$PID_FILE")"
+
+    if ! kill -0 "$pid" 2>/dev/null; then
+      print "fishhawkd already stopped"
+      rm -f "$PID_FILE"
+    else
+      kill -TERM "$pid"
+
+      local i=0
+      while kill -0 "$pid" 2>/dev/null && (( i < 5 )); do
+        sleep 1
+        (( ++i ))   # pre-increment; post-increment returns 1 at i==0 → set -e abort (the #631 trigger)
+      done
+
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid"
+        print "fishhawkd killed (SIGKILL after 5s)"
+      else
+        print "fishhawkd stopped"
+      fi
+
+      rm -f "$PID_FILE"
+    fi
+  fi
+
+  _clean_stray_pid_files "${PID_FILE:h}"
+  _clean_stray_nonce_files "${PID_FILE:h}"
+
+  # Port fallback (#965): kill a stale fishhawkd squatter (orphaned by a lost
+  # pid file), or report a foreign listener and refuse to claim success. The
+  # nonce file lets the fallback prove a stale listener is ours (#1018), so it
+  # is removed only AFTER the fallback ran — but on every teardown path.
+  if ! _down_port_fallback "$(_healthz_port)" "$PID_FILE" "$NONCE_FILE"; then
+    rm -f "$NONCE_FILE"
+    exit 1
+  fi
+  rm -f "$NONCE_FILE"
+}
+
+# One-step post-merge command: stop fishhawkd (if running), rebuild ALL four
+# binaries, restart fishhawkd, and emit the MCP reconnect signal. Plain `up`
+# no-ops when fishhawkd is already running, so it never rebuilds after a merge;
+# reload (down-then-up) closes that gap. reload forces --all because the
+# post-merge `origin/main...HEAD` diff is empty (HEAD == origin/main), so the
+# rebuild matrix would match nothing and silently skip runner/CLI/mcp. The MCP
+# reconnect banner is decoupled from the rebuild: it consults the merge-aware
+# diff (HEAD@{1}..HEAD), so a full rebuild does not false-nag a reconnect.
+# Extra flags (--start-deps, a redundant --all) forward to cmd_up unchanged.
+cmd_reload() {
+  print "reload: starting"
+  if [[ -f "$PID_FILE" ]]; then
+    cmd_down
+  fi
+  cmd_up --all "$@"
+}
+
+# One-step post-merge walk: collapse the per-PR post-merge ritual into a single
+# invocation. Fast-forward-pull main, prune the merged local branch via the
+# existing scripts/cleanup-merged, optionally confirm a given issue is closed,
+# then run reload LAST so its built-in /healthz readiness gate (#628 — non-zero
+# exit + log tail on failure) and MCP-reconnect verdict (#612) are inherited and
+# the verdict is the command's final printed line. reload is the down-then-up
+# stack primitive this composes. An optional leading numeric arg is the issue
+# number to confirm closed (warn-only, non-fatal); remaining flags (--start-deps,
+# a redundant --all) forward to cmd_reload unchanged.
+cmd_post_merge() {
+  print "post-merge: starting"
+
+  local issue=''
+  if [[ "${1:-}" == <-> ]]; then
+    issue="$1"
+    shift
+  fi
+
+  # Sync main. --ff-only refuses a non-fast-forward merge, so a diverged local
+  # main exits non-zero (ZERR trap reports the site) rather than silently landing
+  # a merge commit or proceeding onto a stale tree. git pull updates the reflog,
+  # so cmd_up's merge-aware HEAD@{1}..HEAD diff reflects exactly what was pulled.
+  git checkout main
+  git pull --ff-only origin main
+
+  # Prune the merged branch. cleanup-merged self-fetches origin/main and deletes
+  # only branches that are ancestors of origin/main, so it is safe to call
+  # unconditionally and never deletes main. Reuse, do not reimplement.
+  "${REPO_ROOT}/scripts/cleanup-merged"
+
+  # Optional issue-closed confirmation. Warn-only: a not-yet-closed issue must
+  # not block the local stack reload, and an absent/unauthenticated gh degrades
+  # gracefully. Placed BEFORE reload so the reconnect verdict stays the last line.
+  if [[ -n "$issue" ]]; then
+    local state=''
+    if state="$(gh issue view "$issue" --json state --jq '.state' 2>/dev/null)"; then
+      if [[ "$state" != "CLOSED" ]]; then
+        print -u2 "warning: issue #${issue} is ${state}, not CLOSED"
+      else
+        print "issue #${issue}: closed"
+      fi
+    else
+      print -u2 "warning: could not confirm issue #${issue} state (gh unavailable or unauthenticated)"
+    fi
+  fi
+
+  # reload LAST: forces --all, gates the spawn on _await_healthz (log tail +
+  # exit 1 on failure), and prints the MCP reconnect verdict as its final line.
+  cmd_reload "$@"
+}
+
+# Local Kubernetes bring-up against Docker Desktop's cluster. Builds the
+# fishhawkd image into the host Docker daemon (which Docker-Desktop k8s shares,
+# so no registry push / kind load), helm-installs the chart with values-local
+# overriding the image to the local build, waits for the rollout, then opens a
+# port-forward and gates on /healthz — the authoritative readiness signal
+# (rollout status can report available before the post-install migrate Job
+# finishes; fishhawkd only answers healthy after its own startup completes).
+# Fails loud (kubectl logs + pods tail, non-zero exit) on a stuck rollout or a
+# /healthz timeout, mirroring cmd_up's readiness-gate contract. This is the
+# operator smoke test for the chart — not exercised in CI (no cluster).
+# After fishhawkd is healthy, if the dev-only in-cluster Jaeger is present
+# (values-local enables it), also opens a forward for its UI (16686) + OTLP HTTP
+# (4318) so the host-spawned runner can emit spans to localhost:4318.
+cmd_k8s_up() {
+  print "k8s: starting"
+  local pf_port=8080
+
+  print "building image $(_k8s_image_ref)..."
+  (cd "${REPO_ROOT}" && docker build --build-arg GIT_SHA="$(_dev_git_sha)" -t "$(_k8s_image_ref)" -f backend/Dockerfile .)
+
+  print "helm upgrade --install fishhawk..."
+  helm upgrade --install fishhawk "${REPO_ROOT}/deploy/helm/fishhawk" \
+    -f "${REPO_ROOT}/deploy/helm/fishhawk/values-local.yaml" \
+    --set image.tag=dev-local \
+    --set image.pullPolicy=IfNotPresent
+
+  print "waiting for rollout..."
+  # Catch the rollout failure ourselves: a stuck/CrashLoopBackOff pod makes
+  # `kubectl rollout status` exit non-zero, which would otherwise trip set -e
+  # and abort before any diagnostics ran. Tail pods + logs to stderr first so
+  # the rollout leg honors the same fail-loud contract as the /healthz leg.
+  if ! kubectl rollout status deployment/fishhawk --timeout=120s; then
+    print -u2 "error: deployment/fishhawk rollout did not complete within 120s"
+    print -u2 "recent pod state + logs:"
+    kubectl get pods >&2 || true
+    kubectl logs deploy/fishhawk --tail=20 >&2 || true
+    exit 1
+  fi
+
+  # Port-forward in the background; track its pid in a named file (mirrors
+  # PID_FILE) so cmd_k8s_down kills exactly this process, never an unrelated
+  # forward. The forward stays in the foreground for its lifetime, so the
+  # _await_healthz `kill -0` check fails fast if it dies mid-poll.
+  mkdir -p "${REPO_ROOT}/.fishhawk"
+  kubectl port-forward "svc/fishhawk" "${pf_port}:8080" >/dev/null 2>&1 &
+  local pf_pid=$!
+  disown
+  print "$pf_pid" > "$K8S_PF_PID_FILE"
+
+  if ! _await_healthz "$pf_pid" "$(_k8s_healthz_url "$pf_port")" 60; then
+    print -u2 "error: fishhawkd did not become healthy within 60s"
+    print -u2 "recent pod state + logs:"
+    kubectl get pods >&2 || true
+    kubectl logs deploy/fishhawk --tail=20 >&2 || true
+    kill "$pf_pid" 2>/dev/null || true
+    rm -f "$K8S_PF_PID_FILE"
+    exit 1
+  fi
+
+  print "fishhawkd reachable at $(_k8s_healthz_url "$pf_port") (port-forward pid ${pf_pid})"
+
+  # Jaeger trace-collector forward (dev-only; values-local enables jaeger). The
+  # spans come from fishhawk-runner, which fishhawk-mcp spawns on THIS host
+  # (inheriting its env) — not in-cluster — so the runner reaches the in-cluster
+  # collector at localhost:4318 through this forward, and the UI is at
+  # localhost:16686 over the same forward. One kubectl process forwards both
+  # ports; its pid is tracked in K8S_JAEGER_PF_PID_FILE so k8s-down kills exactly
+  # this forward. Guarded on the Service existing so a jaeger-disabled override
+  # is a clean skip.
+  if kubectl get svc fishhawk-jaeger >/dev/null 2>&1; then
+    kubectl port-forward "svc/fishhawk-jaeger" 16686:16686 4318:4318 >/dev/null 2>&1 &
+    local jaeger_pf_pid=$!
+    disown
+    print "$jaeger_pf_pid" > "$K8S_JAEGER_PF_PID_FILE"
+    print "jaeger UI at http://localhost:16686, OTLP HTTP at http://localhost:4318 (port-forward pid ${jaeger_pf_pid})"
+    print "  to capture runner spans, set OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 on this host (unset = no-op)"
+  fi
+}
+
+# Tear down the local k8s deployment: kill the tracked port-forward, then
+# helm-uninstall the release. Both steps are idempotent — a missing pid file or
+# an already-uninstalled release ('release: not found') is a no-op — so a double
+# teardown is harmless.
+cmd_k8s_down() {
+  if [[ -f "$K8S_PF_PID_FILE" ]]; then
+    local pf_pid
+    pf_pid="$(cat "$K8S_PF_PID_FILE")"
+    if kill -0 "$pf_pid" 2>/dev/null; then
+      kill "$pf_pid" 2>/dev/null || true
+      print "port-forward stopped (pid ${pf_pid})"
+    fi
+    rm -f "$K8S_PF_PID_FILE"
+  fi
+
+  # Tear down the jaeger forward too (only present when jaeger was enabled).
+  if [[ -f "$K8S_JAEGER_PF_PID_FILE" ]]; then
+    local jaeger_pf_pid
+    jaeger_pf_pid="$(cat "$K8S_JAEGER_PF_PID_FILE")"
+    if kill -0 "$jaeger_pf_pid" 2>/dev/null; then
+      kill "$jaeger_pf_pid" 2>/dev/null || true
+      print "jaeger port-forward stopped (pid ${jaeger_pf_pid})"
+    fi
+    rm -f "$K8S_JAEGER_PF_PID_FILE"
+  fi
+
+  # Only an absent release is a no-op. Capture stderr so a genuine failure
+  # (unreachable cluster, bad kubeconfig, permission denied) is surfaced and
+  # exits non-zero, never misreported as a harmless 'nothing to uninstall'.
+  local uninstall_out
+  if uninstall_out="$(helm uninstall fishhawk 2>&1)"; then
+    print "helm release fishhawk uninstalled"
+  elif print -r -- "$uninstall_out" | grep -qi 'not found'; then
+    print "helm release fishhawk not found (nothing to uninstall)"
+  else
+    print -u2 "error: helm uninstall fishhawk failed:"
+    print -u2 -- "$uninstall_out"
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Acceptance preview (E31.18 / #1569): `scripts/dev preview [<sha-or-ref>]`
+# builds the run's merge candidate in a detached worktree and serves it on its
+# own port against an isolated database, so the acceptance agent validates the
+# PR branch instead of the orchestrating fishhawkd's main build. The runner's
+# FISHHAWK_ACCEPTANCE_PREVIEW_CMD hook invokes it bare (the SHA arrives via
+# FISHHAWK_PREVIEW_SHA); FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD invokes
+# `scripts/dev preview-down`.
+#
+# Least-privilege containment (E31.19 / #1577): the merge candidate is UNTRUSTED
+# agent-authored committed code, and it BUILDS-then-RUNS with a live
+# FISHHAWKD_DATABASE_URL. If that URL carried the operator's dev-Postgres
+# superuser credential (fishhawk:fishhawk) with only the database NAME swapped,
+# branch code could connect to a DIFFERENT database name and reach the
+# operator's dev data. So the preview binary receives a dedicated non-superuser
+# role (default fishhawk_preview) that OWNS only the throwaway <db>_preview
+# database and is DENIED CONNECT to the dev database; the operator's admin URL
+# (superuser creds) is used ONLY for the privileged role/DB provisioning the
+# preview role cannot itself perform, and is NEVER handed to branch code.
+# _preview_role_setup NORMALIZES the role on every provision (guarded CREATE
+# then an unconditional ALTER ROLE … NOSUPERUSER NOCREATEDB NOCREATEROLE
+# NOREPLICATION NOBYPASSRLS), so a pre-existing role with elevated attributes or
+# a stale password is forced back to the least-privilege contract each start.
+# The role is a stable, idempotently-(re)created local-dev artifact — NOT
+# dropped at preview-down, because it OWNS the persisted preview database (a
+# DROP ROLE would fail on that dependency); the next start DROP/CREATEs the DB.
+#
+# Durable dev-DB side effect + rollback: REVOKE CONNECT … FROM PUBLIC changes
+# the dev database's ACL durably (the operator's superuser role bypasses it, so
+# `scripts/dev up` is unaffected). To undo the Postgres-side effects on a dev DB
+# that already ran the new preview:
+#   psql "$FISHHAWKD_DATABASE_URL" -c 'GRANT CONNECT ON DATABASE "fishhawk" TO PUBLIC;'
+# then, after DROPping any preview database the role owns:
+#   psql "$FISHHAWKD_DATABASE_URL" -c 'DROP ROLE IF EXISTS fishhawk_preview;'
+# ---------------------------------------------------------------------------
+
+# Pure: the bare database name from a connection URL — drop ?query, drop the
+# scheme (so :// can't satisfy the / check), take the segment after the last
+# '/'. Non-zero with no output when the URL carries no database name. Shared by
+# _preview_db_name (preview DB) and cmd_preview (the dev DB, for the CONNECT
+# revoke). Git-free/env-free so scripts/test-dev can drive it with crafted input.
+_db_name_from_url() {
+  local url="$1"
+  local base="${url%%\?*}"      # drop ?query
+  local rest="${base#*://}"     # drop scheme, so :// can't satisfy the / check
+  if [[ "$rest" != */* ]]; then
+    return 1
+  fi
+  local dbname="${rest##*/}"
+  if [[ -z "$dbname" ]]; then
+    return 1
+  fi
+  print -r -- "$dbname"
+}
+
+# Pure: the isolated preview database name — the base URL's database name with
+# an `_preview` suffix, so it can NEVER equal (and thus never destroy) the dev
+# database. Non-zero with no output when the URL carries no database name.
+_preview_db_name() {
+  local dbname
+  if ! dbname="$(_db_name_from_url "$1")"; then
+    return 1
+  fi
+  print -r -- "${dbname}_preview"
+}
+
+# Pure: the least-privilege preview role name (default fishhawk_preview) and its
+# password (default fishhawk_preview — a fixed LOCAL-dev credential). Both
+# overridable; an overridden password MUST be URL-safe (it is spliced into the
+# preview DATABASE_URL by _preview_db_url — the default is safe).
+_preview_db_role() {
+  print -r -- "${FISHHAWK_PREVIEW_DB_ROLE:-fishhawk_preview}"
+}
+
+_preview_db_password() {
+  print -r -- "${FISHHAWK_PREVIEW_DB_PASSWORD:-fishhawk_preview}"
+}
+
+# Pure: the DATABASE_URL handed to the UNTRUSTED preview binary — the base URL
+# with BOTH its database name swapped for the _preview-suffixed one AND its
+# userinfo swapped for the least-privilege role's credentials (NOT the
+# operator's), query string preserved. Non-zero when the URL carries no database
+# name (mirrors _preview_db_name). The rebuild isolates userinfo from hostport by
+# splitting the authority (before the first '/') at its LAST '@'.
+_preview_db_url() {
+  local url="$1"
+  local base="${url%%\?*}"
+  local query=""
+  if [[ "$url" == *\?* ]]; then query="?${url#*\?}"; fi
+  local dbname
+  if ! dbname="$(_preview_db_name "$url")"; then
+    return 1
+  fi
+  local scheme="" rest="$base"
+  if [[ "$base" == *://* ]]; then
+    scheme="${base%%://*}://"
+    rest="${base#*://}"
+  fi
+  local authority="${rest%%/*}"       # userinfo@hostport
+  local hostport="${authority##*@}"   # after the LAST '@' — userinfo is dropped
+  local role password
+  role="$(_preview_db_role)"
+  password="$(_preview_db_password)"
+  print -r -- "${scheme}${role}:${password}@${hostport}/${dbname}${query}"
+}
+
+# Preview listen address / port / healthz URL, from FISHHAWK_PREVIEW_ADDR
+# (default localhost:8090 — deliberately distinct from the orchestrating
+# fishhawkd's 8080). Mirrors the _healthz_port/_healthz_url derivation.
+_preview_addr() {
+  print -r -- "${FISHHAWK_PREVIEW_ADDR:-localhost:8090}"
+}
+
+_preview_port() {
+  local addr
+  addr="$(_preview_addr)"
+  local port="${addr##*:}"
+  if [[ -z "$port" || "$port" == "$addr" ]]; then port=8090; fi
+  print "$port"
+}
+
+_preview_healthz_url() {
+  print "http://localhost:$(_preview_port)/healthz"
+}
+
+# Extract the git_sha value from a /healthz JSON body; prints the sha or
+# nothing when the field is absent. Same compact Go-marshaled `"key":"value"`
+# shape (and the same always-return-0 contract) as _nonce_from_healthz_body.
+_git_sha_from_healthz_body() {
+  local body="$1"
+  local match=""
+  if match="$(print -r -- "$body" | grep -Eo '"git_sha":"[^"]*"' | head -n 1)"; then
+    print -r -- "$match" | cut -d'"' -f4
+  fi
+}
+
+# Poll <url> until fishhawkd <pid> answers GET /healthz with git_sha exactly
+# <want> (the stamped short SHA — the build-identity readiness gate; the
+# runner's probeTargetIdentity then verifies the same value against the full
+# expected head SHA), for up to <deadline> seconds. Returns 1 early if the
+# process died, or when the deadline elapses without an identity match — a
+# healthy body with the WRONG git_sha keeps polling, so a slow-to-exit prior
+# listener can't fail the gate spuriously. #631 discipline: every check runs
+# in a tested context.
+_await_preview_healthz() {
+  local pid="$1"
+  local url="$2"
+  local want="$3"
+  local deadline="${4:-30}"
+  local i=0 body="" got=""
+  while (( i < deadline )); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      return 1
+    fi
+    if body="$(curl --silent --fail --max-time 2 "$url" 2>/dev/null)"; then
+      got="$(_git_sha_from_healthz_body "$body")"
+      if [[ -n "$got" && "$got" == "$want" ]]; then
+        return 0
+      fi
+    fi
+    sleep 1
+    (( ++i ))   # pre-increment; post-increment returns 1 at i==0 → set -e abort (#631)
+  done
+  return 1
+}
+
+# Provision + NORMALIZE the least-privilege preview role, and deny it the dev
+# database (E31.19 / #1577). Runs privileged SQL against the BASE (operator,
+# superuser) URL — the preview role cannot grant itself these. Idempotent across
+# repeated preview starts (the runner re-provisions per acceptance stage):
+#   1. Guarded CREATE ROLE … LOGIN (only WHEN NOT EXISTS) — a plain login role,
+#      no elevated attributes at birth.
+#   2. UNCONDITIONAL ALTER ROLE … NOSUPERUSER NOCREATEDB NOCREATEROLE
+#      NOREPLICATION NOBYPASSRLS + reset password (binding condition 1,
+#      normalize-always): forces a pre-existing role with elevated attributes or
+#      a stale password back to the least-privilege contract every provision.
+#   3. REVOKE CONNECT ON DATABASE <dev_db> FROM PUBLIC *and* explicitly FROM the
+#      role (binding condition 2): a pre-existing per-role CONNECT grant survives
+#      a PUBLIC-only revoke, so both are revoked. The operator's superuser role
+#      bypasses the ACL, so its own dev access is unaffected.
+# Mirrors _preview_db_reset's host-psql / docker-exec execution shape.
+_preview_role_setup() {
+  local base_url="$1"
+  local dev_db="$2"
+  local role="$3"
+  local password="$4"
+  local create_sql="DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${role}') THEN CREATE ROLE ${role} LOGIN PASSWORD '${password}'; END IF; END \$\$"
+  local normalize_sql="ALTER ROLE ${role} WITH LOGIN PASSWORD '${password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+  local revoke_public_sql="REVOKE CONNECT ON DATABASE \"${dev_db}\" FROM PUBLIC"
+  local revoke_role_sql="REVOKE CONNECT ON DATABASE \"${dev_db}\" FROM ${role}"
+  if command -v psql &>/dev/null; then
+    psql "$base_url" -v ON_ERROR_STOP=1 -q -c "$create_sql" -c "$normalize_sql" -c "$revoke_public_sql" -c "$revoke_role_sql"
+  else
+    docker exec fishhawk-postgres psql "$base_url" -v ON_ERROR_STOP=1 -q -c "$create_sql" -c "$normalize_sql" -c "$revoke_public_sql" -c "$revoke_role_sql"
+  fi
+}
+
+# DROP/CREATE the preview database at every preview start — deterministic
+# isolation: PR-branch migrations run only ever against a throwaway database,
+# never the dev one. The database is CREATEd OWNER <role> (the least-privilege
+# preview role) so that role can create objects in the public schema (PG15+:
+# public is owned by pg_database_owner, of which the DB owner is implicitly a
+# member) and run `migrate up` in its OWN database. WITH (FORCE) (postgres 13+;
+# the dev compose pins 16) terminates any straggler connection from a
+# just-killed prior preview. Statements run against the BASE database URL
+# (operator creds — you cannot drop the database you are connected to, and only
+# the superuser can hand ownership to another role). Prefers a host psql;
+# degrades to psql inside the fishhawk-postgres compose container.
+_preview_db_reset() {
+  local base_url="$1"
+  local preview_db="$2"
+  local role="$3"
+  local drop_sql="DROP DATABASE IF EXISTS \"${preview_db}\" WITH (FORCE)"
+  local create_sql="CREATE DATABASE \"${preview_db}\" OWNER ${role}"
+  if command -v psql &>/dev/null; then
+    psql "$base_url" -v ON_ERROR_STOP=1 -q -c "$drop_sql" -c "$create_sql"
+  else
+    docker exec fishhawk-postgres psql "$base_url" -v ON_ERROR_STOP=1 -q -c "$drop_sql" -c "$create_sql"
+  fi
+}
+
+# TERM→5s→KILL the pid tracked in <pid_file>, then remove the file. Idempotent:
+# a missing file or an already-dead pid is a clean no-op. Parameterized on the
+# pid file so scripts/test-dev can drive it against a tempdir fixture.
+_preview_kill_tracked() {
+  local pid_file="$1"
+  if [[ ! -f "$pid_file" ]]; then
+    print "preview fishhawkd is not running (no pid file)"
+    return 0
+  fi
+  local pid
+  pid="$(cat "$pid_file")"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    print "preview fishhawkd already stopped"
+    rm -f "$pid_file"
+    return 0
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  local i=0
+  while kill -0 "$pid" 2>/dev/null && (( i < 5 )); do
+    sleep 1
+    (( ++i ))   # pre-increment; post-increment returns 1 at i==0 → set -e abort (#631)
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+    print "preview fishhawkd killed (SIGKILL after 5s)"
+  else
+    print "preview fishhawkd stopped"
+  fi
+  rm -f "$pid_file"
+}
+
+# Remove the preview worktree at <dir>. `git worktree remove --force` handles
+# the registered case; an unregistered leftover directory (or a repo state git
+# refuses to touch) degrades to rm -rf — the path is our own fixed
+# .fishhawk/preview-worktree, never operator data. Prune afterwards so a stale
+# registration can't block the next `git worktree add`. Idempotent.
+_preview_remove_worktree() {
+  local dir="$1"
+  if [[ ! -d "$dir" ]]; then
+    git -C "${REPO_ROOT}" worktree prune 2>/dev/null || true
+    return 0
+  fi
+  if git -C "${REPO_ROOT}" worktree remove --force "$dir" 2>/dev/null; then
+    print "preview worktree removed"
+  else
+    rm -rf "$dir"
+    print "preview worktree removed (rm -rf fallback)"
+  fi
+  git -C "${REPO_ROOT}" worktree prune 2>/dev/null || true
+}
+
+# Credential-stripped exec prefix (E31.18 / #1569 security fixup, ADR-029
+# default-deny posture) for the UNTRUSTED merge-candidate binary. cmd_preview
+# sources .env — which in the dogfood carries the runner's model/GitHub/backend
+# tokens (ANTHROPIC_API_KEY, FISHHAWK_GITHUB_TOKEN, FISHHAWK_API_TOKEN, …) — so
+# before it BUILDS-then-RUNS branch fishhawkd (`migrate up` / `serve`) those
+# secrets must not reach branch code with network egress (the lethal-trifecta
+# shape). `env -i` clears the inherited environment and re-exports ONLY the
+# non-secret essentials the Go binary needs to boot: PATH/HOME plus locale/TZ.
+# Per-call FISHHAWKD_* config (the isolated DATABASE_URL, the ADDR) is appended
+# by the caller. The per-call FISHHAWKD_DATABASE_URL the caller appends is the
+# LEAST-PRIVILEGE preview URL (_preview_db_url): a non-superuser role scoped to
+# the throwaway <db>_preview database and DENIED CONNECT to the dev database, so
+# even the credential the branch binary DOES receive cannot reach dev data.
+# The prefix words land in the global array `reply` so the call sites can splice
+# them and scripts/test-dev can assert the containment.
+_preview_branch_env() {
+  reply=(env -i "PATH=${PATH}" "HOME=${HOME}")
+  if [[ -n "${LANG:-}" ]]; then reply+=("LANG=${LANG}"); fi
+  if [[ -n "${TZ:-}" ]]; then reply+=("TZ=${TZ}"); fi
+}
+
+# `scripts/dev preview [<sha-or-ref>]` — build and serve the merge candidate.
+# The positional arg defaults to $FISHHAWK_PREVIEW_SHA so the runner's
+# provisioning hook can invoke the command bare.
+cmd_preview() {
+  print "preview: starting"
+
+  # Environment (same posture as cmd_up): FISHHAWKD_DATABASE_URL and the
+  # FISHHAWK_PREVIEW_* overrides may live only in .env.
+  if [[ -f "${REPO_ROOT}/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/.env"
+    set +a
+  else
+    print "warning: .env not found — using current shell environment"
+  fi
+
+  local ref="${1:-${FISHHAWK_PREVIEW_SHA:-}}"
+  if [[ -z "$ref" ]]; then
+    _die "no SHA to preview — pass one (scripts/dev preview <sha-or-ref>) or set FISHHAWK_PREVIEW_SHA"
+  fi
+  local base_url="${FISHHAWKD_DATABASE_URL:-}"
+  if [[ -z "$base_url" ]]; then
+    _die "FISHHAWKD_DATABASE_URL is not set — the preview needs it to derive its isolated _preview database"
+  fi
+  local preview_db="" preview_url="" dev_db=""
+  if ! preview_db="$(_preview_db_name "$base_url")"; then
+    _die "FISHHAWKD_DATABASE_URL carries no database name — cannot derive the _preview database"
+  fi
+  dev_db="$(_db_name_from_url "$base_url")"
+  # The least-privilege preview URL (role creds, NOT the operator's) is the ONLY
+  # database credential handed to the untrusted branch binary. base_url
+  # (operator/superuser creds) is used ONLY for the privileged role-setup + DB
+  # reset below, and is NEVER spliced into a branch-exec env.
+  preview_url="$(_preview_db_url "$base_url")"
+  local role password
+  role="$(_preview_db_role)"
+  password="$(_preview_db_password)"
+
+  # Fetch, then resolve the ref. A PR-head SHA may not be reachable from any
+  # already-fetched branch, so an unresolved ref gets one direct-fetch retry
+  # before failing. Offline fetch degrades with a warning — the ref may
+  # already be local.
+  if ! git -C "${REPO_ROOT}" fetch origin --quiet 2>/dev/null; then
+    print "warning: git fetch origin failed — resolving ${ref} against local objects only"
+  fi
+  local sha=""
+  if ! sha="$(git -C "${REPO_ROOT}" rev-parse --verify --quiet "${ref}^{commit}")"; then
+    if git -C "${REPO_ROOT}" fetch origin "$ref" --quiet 2>/dev/null; then
+      sha="$(git -C "${REPO_ROOT}" rev-parse --verify --quiet "${ref}^{commit}")" || sha=""
+    fi
+  fi
+  if [[ -z "$sha" ]]; then
+    _die "could not resolve '${ref}' to a commit (after git fetch origin) — is the run branch pushed?"
+  fi
+  local short_sha
+  short_sha="$(git -C "${REPO_ROOT}" rev-parse --short "$sha")"
+
+  # Deterministic restart: tear down any prior preview (tracked pid + worktree)
+  # before this one — the runner hook re-provisions per acceptance stage.
+  _preview_kill_tracked "$PREVIEW_PID_FILE"
+  _preview_remove_worktree "$PREVIEW_WORKTREE"
+
+  # Port preflight (#965 posture): a listener on the preview port means the
+  # spawn below would bind-fail. Pre-empt a stale SAME-BINARY orphan from a
+  # cancelled/failed run (#1675) instead of failing loud: reuse the reclaim
+  # (_down_port_fallback, no nonce arg — preview daemons are git_sha-gated, not
+  # nonce-stamped, so it degrades to the comm-basename ownership heuristic),
+  # which TERM→KILLs a stale fishhawkd-named listener and returns 0. Only a
+  # genuine FOREIGN holder (reclaim returns non-zero, having already reported
+  # the pid to stderr) fails loud, with the operator-facing actionable message
+  # retained. lsof-missing / no-listeners are handled inside the reclaim
+  # (warn+return 0 / return 0), preserving today's degraded behavior.
+  local pport
+  pport="$(_preview_port)"
+  if ! _down_port_fallback "$pport" "$PREVIEW_PID_FILE"; then
+    _die "preview port ${pport} already has a foreign listener — run 'scripts/dev preview-down', or kill the pid, then retry"
+  fi
+
+  # Detached preview worktree at the merge candidate. A clean detached
+  # checkout, so the GitSHA stamp below carries no -dirty suffix — a dirty
+  # stamp would (correctly) fail the runner's fail-closed staleness probe.
+  mkdir -p "${PREVIEW_WORKTREE:h}"
+  print "preview: adding worktree at ${short_sha}..."
+  git -C "${REPO_ROOT}" worktree add --quiet --detach "$PREVIEW_WORKTREE" "$sha"
+
+  # Build fishhawkd from the preview tree, stamped with the preview SHA via
+  # the same _build_ldflags path the dev build uses (#1007). The binary lands
+  # inside the worktree so preview-down's removal cleans it up.
+  print "preview: building fishhawkd (GitSHA=${short_sha})..."
+  local pbin="${PREVIEW_WORKTREE}/bin/fishhawkd"
+  if ! (cd "$PREVIEW_WORKTREE" && mkdir -p bin && go build -ldflags "$(_build_ldflags fishhawkd "$short_sha")" -o bin/fishhawkd ./backend/cmd/fishhawkd/); then
+    print -u2 "error: preview fishhawkd build failed at ${short_sha}"
+    _preview_remove_worktree "$PREVIEW_WORKTREE"
+    exit 1
+  fi
+
+  # Least-privilege role provisioning FIRST (against operator creds): create +
+  # normalize the non-superuser preview role and deny it CONNECT to the dev DB,
+  # so the preview URL handed to branch code below cannot reach dev data.
+  print "preview: provisioning least-privilege role ${role}..."
+  if ! _preview_role_setup "$base_url" "$dev_db" "$role" "$password"; then
+    print -u2 "error: could not provision the least-privilege preview role ${role} — is postgres up (docker compose up -d)?"
+    _preview_remove_worktree "$PREVIEW_WORKTREE"
+    exit 1
+  fi
+
+  # Isolated database: DROP/CREATE <dbname>_preview OWNED by the preview role,
+  # then run the PREVIEW binary's migrations against it under that role's creds —
+  # PR-branch migrations never touch the dev database.
+  print "preview: resetting database ${preview_db}..."
+  if ! _preview_db_reset "$base_url" "$preview_db" "$role"; then
+    print -u2 "error: could not DROP/CREATE ${preview_db} — is postgres up (docker compose up -d)?"
+    _preview_remove_worktree "$PREVIEW_WORKTREE"
+    exit 1
+  fi
+  print "preview: applying migrations..."
+  _preview_branch_env
+  if ! "${reply[@]}" "FISHHAWKD_DATABASE_URL=$preview_url" "$pbin" migrate up; then
+    print -u2 "error: preview migrations failed against ${preview_db}"
+    _preview_remove_worktree "$PREVIEW_WORKTREE"
+    exit 1
+  fi
+
+  # Spawn on the preview address and gate readiness on /healthz echoing the
+  # stamped git_sha — serving is not enough; the listener must BE the merge
+  # candidate (the same identity the runner's probe then re-verifies).
+  local paddr
+  paddr="$(_preview_addr)"
+  mkdir -p "$LOG_DIR"
+  _preview_branch_env
+  "${reply[@]}" "FISHHAWKD_DATABASE_URL=$preview_url" "FISHHAWKD_ADDR=$paddr" "$pbin" serve >> "$PREVIEW_LOG_FILE" 2>&1 &
+  local pid=$!
+  disown
+  print "$pid" > "$PREVIEW_PID_FILE"
+
+  if ! _await_preview_healthz "$pid" "$(_preview_healthz_url)" "$short_sha" 30; then
+    print -u2 "error: preview fishhawkd did not serve git_sha=${short_sha} on $(_preview_healthz_url) within 30s"
+    print -u2 "last ${PREVIEW_LOG_FILE} lines:"
+    tail -n 15 "$PREVIEW_LOG_FILE" >&2
+    _preview_kill_tracked "$PREVIEW_PID_FILE"
+    _preview_remove_worktree "$PREVIEW_WORKTREE"
+    exit 1
+  fi
+
+  print "preview fishhawkd started (pid ${pid}, git_sha ${short_sha}) on ${paddr} — db ${preview_db}, logs: ${PREVIEW_LOG_FILE}"
+}
+
+# `scripts/dev preview-down` — TERM→KILL the tracked preview daemon, remove
+# the preview worktree (and the binary inside it), drop the pid file. The
+# preview database is left in place; the next preview start DROP/CREATEs it.
+cmd_preview_down() {
+  _preview_kill_tracked "$PREVIEW_PID_FILE"
+  # Reclaim an orphaned preview port (#1675): a cancelled/failed run can leave
+  # the preview fishhawkd LISTENing on the port with its pid file already gone,
+  # so the _preview_kill_tracked 'no pid file' no-op above leaves the squatter
+  # alive. Reuse the #965/#1018 ownership heuristic (no nonce arg — preview
+  # daemons are git_sha-gated, not nonce-stamped) to TERM→KILL a stale
+  # fishhawkd-named listener, or report + return non-zero for a FOREIGN one so
+  # preview-down never falsely claims a clean shutdown while :8090 is held.
+  local rc=0
+  _down_port_fallback "$(_preview_port)" "$PREVIEW_PID_FILE" || rc=$?
+  _preview_remove_worktree "$PREVIEW_WORKTREE"
+  return $rc
+}
+
+# `scripts/dev sweep [--days N] [--yes] [--dry-run]` — remove merged-clean
+# operator worktrees under .claude/worktrees (never a dirty one, never the
+# worktree the command runs from, never the main checkout), then prune aged run
+# litter (.git/fishhawk-worktrees/run-* dirs + run-*.runid files) and keyed /tmp
+# sidecars older than N days (default 7). ONE confirmation gates all removal:
+# `read -q` when stdin is a tty; a non-tty stdin without --yes (or a 'no' answer)
+# lists candidates and exits 0 WITHOUT removing anything — never a hung prompt in
+# a non-interactive session. Branch deletion is delegated to scripts/cleanup-merged
+# AFTER worktree removal (git refuses to delete a branch checked out in any
+# worktree — exactly why cleanup-merged alone never cleans these).
+cmd_sweep() {
+  local days=7 assume_yes=0 dry_run=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --days)
+        shift
+        days="${1:-}"
+        if [[ -z "$days" || "$days" == *[!0-9]* ]]; then
+          _die "sweep: --days requires a non-negative integer (got: '${days}')"
+        fi
+        ;;
+      --days=*)
+        days="${1#--days=}"
+        if [[ -z "$days" || "$days" == *[!0-9]* ]]; then
+          _die "sweep: --days requires a non-negative integer (got: '${days}')"
+        fi
+        ;;
+      --yes)     assume_yes=1 ;;
+      --dry-run) dry_run=1 ;;
+      *)         _die "sweep: unknown argument '$1'" ;;
+    esac
+    shift
+  done
+
+  local base_ref="origin/main"
+  local root
+  if ! root="$(_main_repo_root)"; then
+    _die "sweep: cannot resolve the main repo root (git required)"
+  fi
+  local wt_dir="${root}/.claude/worktrees"
+
+  # Merged-clean operator worktree removal candidates, excluding the worktree
+  # containing $PWD and the main checkout itself.
+  local -a wt_candidates
+  wt_candidates=()
+  local pwd_phys="${PWD:A}"
+  if [[ -d "$wt_dir" ]] && git -C "${REPO_ROOT}" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null 2>&1; then
+    # NB: wtpath, NOT `path` — the lowercase `path` is zsh's special array tied
+    # to $PATH; `read -r class path` would corrupt the command search path.
+    local scan class wtpath pabs
+    scan="$(_scan_operator_worktrees "$wt_dir" "$base_ref")"
+    while IFS=$'\t' read -r class wtpath; do
+      if [[ -z "$wtpath" ]]; then continue; fi
+      if [[ "$class" != merged ]]; then continue; fi
+      pabs="${wtpath:A}"
+      # self-protection: never the current worktree, never the main checkout.
+      if [[ "$pwd_phys" == "$pabs" || "$pwd_phys" == "$pabs"/* ]]; then continue; fi
+      if [[ "$pabs" == "${root:A}" ]]; then continue; fi
+      wt_candidates+=("$wtpath")
+    done <<< "$scan"
+  fi
+
+  # Present candidates (worktrees + a dry-run pass over the litter roots).
+  print "sweep: merged-clean operator worktrees to remove: ${#wt_candidates}"
+  local c
+  for c in "${wt_candidates[@]}"; do print "  $c"; done
+  print "sweep: aged run/tmp litter older than ${days} day(s):"
+  _prune_aged_artifacts "$days" 1 || true
+
+  if (( dry_run )); then
+    print "sweep: --dry-run — nothing removed."
+    return 0
+  fi
+
+  # ONE confirmation. Non-tty stdin without --yes never blocks on a prompt: it
+  # has already listed the candidates above and removes nothing.
+  if (( ! assume_yes )); then
+    if [[ ! -t 0 ]]; then
+      print "sweep: non-interactive stdin and no --yes — listing only, nothing removed. Re-run with --yes to remove."
+      return 0
+    fi
+    print -n "Proceed with removal? [y/N] "
+    if ! read -q; then
+      print ""
+      print "sweep: cancelled — nothing removed."
+      return 0
+    fi
+    print ""
+  fi
+
+  # Remove merged-clean operator worktrees (NO --force: dirtiness was pre-checked;
+  # --force is reserved for the runner-owned run-* dirs in _prune_aged_artifacts).
+  for c in "${wt_candidates[@]}"; do
+    if git -C "${REPO_ROOT}" worktree remove "$c" 2>/dev/null; then
+      print "removed operator worktree: $c"
+    else
+      print -u2 "warning: could not remove operator worktree (skipped): $c"
+    fi
+  done
+  git -C "${REPO_ROOT}" worktree prune 2>/dev/null || true
+
+  # Prune aged run/tmp litter for real.
+  _prune_aged_artifacts "$days" 0 || true
+
+  # Delete the now-un-checked-out merged branches. Reuse, don't reimplement.
+  if [[ -x "${REPO_ROOT}/scripts/cleanup-merged" ]]; then
+    "${REPO_ROOT}/scripts/cleanup-merged" || print -u2 "warning: cleanup-merged reported an error"
+  fi
+
+  print "sweep: done."
+}
+
+_usage() {
+  print -u2 "usage: scripts/dev <up [--all] [--start-deps]|reload [--all] [--start-deps]|post-merge [<issue>] [--start-deps]|preview [<sha-or-ref>]|preview-down|sweep [--days N] [--yes] [--dry-run]|k8s|k8s-down|down>"
+  print -u2 ""
+  print -u2 "  sweep removes merged-clean operator worktrees under .claude/worktrees"
+  print -u2 "  (never a dirty one, never the current worktree) and prunes aged run/tmp"
+  print -u2 "  litter older than --days N (default 7); one confirmation, --yes to skip"
+  print -u2 "  it, --dry-run to list only. A non-tty stdin lists and removes nothing."
+  print -u2 ""
+  print -u2 "  post-merge runs the full per-PR post-merge walk: git pull --ff-only,"
+  print -u2 "  scripts/cleanup-merged, an optional issue-closed check (<issue>), then"
+  print -u2 "  reload (whose /healthz gate + MCP reconnect verdict are inherited)."
+  print -u2 ""
+  print -u2 "  reload is the down-then-up stack primitive post-merge composes; plain up"
+  print -u2 "  no-ops when fishhawkd is already running and so never rebuilds."
+  print -u2 ""
+  print -u2 "  preview builds fishhawkd from <sha-or-ref> (default \$FISHHAWK_PREVIEW_SHA) in"
+  print -u2 "  a detached worktree, serves it on FISHHAWK_PREVIEW_ADDR (default"
+  print -u2 "  localhost:8090) against an isolated <dbname>_preview database, and gates"
+  print -u2 "  readiness on /healthz echoing the stamped git_sha; preview-down tears it"
+  print -u2 "  down. This is the acceptance-stage provisioning hook (E31.18 / #1569)."
+  print -u2 ""
+  print -u2 "  k8s builds the fishhawkd image, helm-installs the chart with values-local"
+  print -u2 "  against the Docker-Desktop cluster, and gates on /healthz; k8s-down kills"
+  print -u2 "  the port-forward and helm-uninstalls. See docs/deploy/kubernetes.md."
+  print -u2 ""
+  print -u2 "binary activation after a rebuild:"
+  print -u2 "  fishhawkd         rebuilt + restarted by up/reload"
+  print -u2 "  fishhawk-runner   picked up automatically (spawned fresh from bin/ per stage)"
+  print -u2 "  fishhawk-mcp      auto-swapped when the fishhawk-mcp-shim is registered; a"
+  print -u2 "                    manual /mcp reconnect only as the unregistered fallback"
+  print -u2 "  fishhawk-mcp-shim rebuilt on disk but a shim-binary change needs a manual /mcp"
+}
+
+# DEV_LIB_ONLY lets scripts/test-dev source this file to unit-test the helpers
+# without triggering the dispatch (and thus the stack).
+if [[ -z "${DEV_LIB_ONLY:-}" ]]; then
+  case "$cmd" in
+    up)         cmd_up "${@:2}" ;;
+    reload)     cmd_reload "${@:2}" ;;
+    post-merge) cmd_post_merge "${@:2}" ;;
+    preview)      cmd_preview "${@:2}" ;;
+    preview-down) cmd_preview_down ;;
+    sweep)        cmd_sweep "${@:2}" ;;
+    k8s)        cmd_k8s_up "${@:2}" ;;
+    k8s-down)   cmd_k8s_down ;;
+    down)       cmd_down ;;
+    *)          _usage; exit 1 ;;
+  esac
+fi

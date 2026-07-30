@@ -1,0 +1,320 @@
+package drive
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+)
+
+// auditStub implements the two audit.Repository methods the engine
+// uses; the embedded nil interface panics on anything else, pinning
+// the engine's read/write surface.
+type auditStub struct {
+	audit.Repository
+	appended []audit.ChainAppendParams
+	entries  []*audit.Entry
+	listErr  error
+	writeErr error
+}
+
+func (a *auditStub) AppendChained(_ context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	if a.writeErr != nil {
+		return nil, a.writeErr
+	}
+	a.appended = append(a.appended, p)
+	rid := p.RunID
+	entry := &audit.Entry{ID: uuid.New(), RunID: &rid, StageID: p.StageID,
+		Category: p.Category, Payload: p.Payload}
+	a.entries = append(a.entries, entry)
+	return entry, nil
+}
+
+func (a *auditStub) ListForRunByCategory(_ context.Context, runID uuid.UUID, category string) ([]*audit.Entry, error) {
+	if a.listErr != nil {
+		return nil, a.listErr
+	}
+	var out []*audit.Entry
+	for _, e := range a.entries {
+		if e.RunID != nil && *e.RunID == runID && e.Category == category {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func TestMechanical_RuleTable(t *testing.T) {
+	for _, rule := range []Rule{
+		RulePlanApprovedDispatch,
+		RuleReviseReplan,
+		RuleRetryReopen,
+		RuleRecoverRedispatch,
+		RuleReviewsSettledGate,
+		RuleFixupRereviewRepark,
+		RuleChecksGreenAwaitingMerge,
+		RuleCIFailed,
+		RuleAcceptancePending,
+		RuleAcceptanceOutcomeUnknown,
+		RuleAcceptanceTriage,
+		RuleDeployInitialization,
+		RuleChildrenDispatch,
+	} {
+		if !Mechanical(rule) {
+			t.Errorf("Mechanical(%q) = false, want true", rule)
+		}
+	}
+	// The acceptance-gate rules (E31.17 / #1568) must byte-match the MCP
+	// next_actions.state strings so the two surfaces cannot diverge; the failed
+	// arm is the shared PREFIX of the MCP paged/rerouting states.
+	if RuleAcceptancePending != "acceptance_pending" {
+		t.Errorf("RuleAcceptancePending = %q, want acceptance_pending", RuleAcceptancePending)
+	}
+	if RuleAcceptanceOutcomeUnknown != "acceptance_settled_outcome_unknown" {
+		t.Errorf("RuleAcceptanceOutcomeUnknown = %q, want acceptance_settled_outcome_unknown", RuleAcceptanceOutcomeUnknown)
+	}
+	if RuleAcceptanceTriage != "acceptance_triage" {
+		t.Errorf("RuleAcceptanceTriage = %q, want acceptance_triage", RuleAcceptanceTriage)
+	}
+	for _, rule := range []Rule{
+		RuleGateApproval,
+		RuleConcernRouting,
+		RuleMerge,
+		Rule("unknown_future_rule"),
+	} {
+		if Mechanical(rule) {
+			t.Errorf("Mechanical(%q) = true, want false (judgment points always park)", rule)
+		}
+	}
+}
+
+func TestEvaluatePlanApproved_GitHubActions_Advances(t *testing.T) {
+	out := EvaluatePlanApproved(run.RunnerKindGitHubActions)
+	if !out.Advance {
+		t.Fatal("Advance = false, want true for runner_kind github_actions")
+	}
+	if out.NextAction != nil {
+		t.Errorf("NextAction = %+v, want nil (nothing for the operator to do)", out.NextAction)
+	}
+}
+
+func TestEvaluatePlanApproved_Local_ParksWithNextAction(t *testing.T) {
+	out := EvaluatePlanApproved(run.RunnerKindLocal)
+	if out.Advance {
+		t.Fatal("Advance = true, want false: the backend cannot spawn the host-side runner (ADR-024)")
+	}
+	if out.NextAction == nil || out.NextAction.Action != "run_implement_stage" {
+		t.Fatalf("NextAction = %+v, want action run_implement_stage", out.NextAction)
+	}
+}
+
+func TestEvaluateReviseReplan_GitHubActions_Advances(t *testing.T) {
+	out := EvaluateReviseReplan(run.RunnerKindGitHubActions)
+	if !out.Advance {
+		t.Fatal("Advance = false, want true for runner_kind github_actions (workflow_dispatch is the re-run)")
+	}
+	if out.NextAction != nil {
+		t.Errorf("NextAction = %+v, want nil (nothing for the operator to do)", out.NextAction)
+	}
+}
+
+func TestEvaluateReviseReplan_Local_ParksWithNextAction(t *testing.T) {
+	out := EvaluateReviseReplan(run.RunnerKindLocal)
+	if out.Advance {
+		t.Fatal("Advance = true, want false: the backend cannot spawn the host-side runner (ADR-024)")
+	}
+	if out.NextAction == nil || out.NextAction.Action != "run_plan_stage" {
+		t.Fatalf("NextAction = %+v, want action run_plan_stage", out.NextAction)
+	}
+}
+
+func TestEvaluateRetryReopen_Local_ParksPerStageType(t *testing.T) {
+	cases := []struct {
+		name       string
+		stageType  run.StageType
+		wantAction string // "" means no next action (defensive nil arm)
+	}{
+		{"plan retried parks run_plan_stage", run.StageTypePlan, "run_plan_stage"},
+		{"implement retried parks run_implement_stage", run.StageTypeImplement, "run_implement_stage"},
+		// A review stage never re-opens to pending (D-timeout/review retries
+		// land at awaiting_approval), so the defensive arm emits no action.
+		{"review retried yields no next action", run.StageTypeReview, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := EvaluateRetryReopen(run.RunnerKindLocal, tc.stageType)
+			if out.Advance {
+				t.Fatal("Advance = true, want false: the backend cannot spawn the host-side runner (ADR-024)")
+			}
+			if tc.wantAction == "" {
+				if out.NextAction != nil {
+					t.Fatalf("NextAction = %+v, want nil for stage type %q", out.NextAction, tc.stageType)
+				}
+				return
+			}
+			if out.NextAction == nil || out.NextAction.Action != tc.wantAction {
+				t.Fatalf("NextAction = %+v, want action %q", out.NextAction, tc.wantAction)
+			}
+		})
+	}
+}
+
+func TestEvaluateRetryReopen_GitHubActions_Advances(t *testing.T) {
+	// github_actions advances regardless of stage type (the
+	// workflow_dispatch edge is the re-run); only the reopened-to-pending
+	// plan/implement paths reach this in practice.
+	for _, st := range []run.StageType{run.StageTypePlan, run.StageTypeImplement} {
+		out := EvaluateRetryReopen(run.RunnerKindGitHubActions, st)
+		if !out.Advance {
+			t.Fatalf("Advance = false for stage type %q, want true for runner_kind github_actions", st)
+		}
+		if out.NextAction != nil {
+			t.Errorf("NextAction = %+v, want nil (nothing for the operator to do)", out.NextAction)
+		}
+	}
+}
+
+func TestEvaluateRecoverRedispatch_Local_ParksWithNextAction(t *testing.T) {
+	out := EvaluateRecoverRedispatch(run.RunnerKindLocal)
+	if out.Advance {
+		t.Fatal("Advance = true, want false: the backend cannot spawn the host-side runner (ADR-024)")
+	}
+	if out.NextAction == nil || out.NextAction.Action != "run_implement_stage" {
+		t.Fatalf("NextAction = %+v, want action run_implement_stage", out.NextAction)
+	}
+}
+
+func TestEvaluateRecoverRedispatch_GitHubActions_Advances(t *testing.T) {
+	out := EvaluateRecoverRedispatch(run.RunnerKindGitHubActions)
+	if !out.Advance {
+		t.Fatal("Advance = false, want true for runner_kind github_actions (workflow_dispatch is the re-run)")
+	}
+	if out.NextAction != nil {
+		t.Errorf("NextAction = %+v, want nil (nothing for the operator to do)", out.NextAction)
+	}
+}
+
+func TestEvaluateChildrenDispatch_GitHubActions_Advances(t *testing.T) {
+	out := EvaluateChildrenDispatch(run.RunnerKindGitHubActions)
+	if !out.Advance {
+		t.Fatal("Advance = false, want true for runner_kind github_actions")
+	}
+	if out.NextAction != nil {
+		t.Errorf("NextAction = %+v, want nil (nothing for the operator to do)", out.NextAction)
+	}
+}
+
+func TestEvaluateChildrenDispatch_Local_ParksWithNextAction(t *testing.T) {
+	out := EvaluateChildrenDispatch(run.RunnerKindLocal)
+	if out.Advance {
+		t.Fatal("Advance = true, want false: the backend cannot spawn the host-side runner (ADR-024)")
+	}
+	if out.NextAction == nil || out.NextAction.Action != "run_implement_stage" {
+		t.Fatalf("NextAction = %+v, want action run_implement_stage", out.NextAction)
+	}
+}
+
+func TestEvaluateDeployInitialization(t *testing.T) {
+	// The deploy-first creation park is host-independent: the SAME outcome
+	// (Advance true + an approve next action) holds regardless of runner kind,
+	// unlike the plan/implement dispatch evaluators that branch on local.
+	for _, rk := range []string{run.RunnerKindGitHubActions, run.RunnerKindLocal} {
+		out := EvaluateDeployInitialization()
+		if !out.Advance {
+			t.Fatalf("Advance = false, want true (the orchestrator already parked the deploy stage at its gate) [runner_kind=%s]", rk)
+		}
+		if out.NextAction == nil || out.NextAction.Action != "fishhawk_approve_deploy" {
+			t.Fatalf("NextAction = %+v, want action fishhawk_approve_deploy [runner_kind=%s]", out.NextAction, rk)
+		}
+	}
+}
+
+func TestEngineRecord_AppendsEntry(t *testing.T) {
+	au := &auditStub{}
+	e := &Engine{Audit: au}
+	runID := uuid.New()
+	stageID := uuid.New()
+
+	e.Record(context.Background(), runID, &stageID, Advance{
+		Rule:       RuleChecksGreenAwaitingMerge,
+		From:       "review:awaiting_approval",
+		To:         "awaiting_merge",
+		Event:      "required checks green",
+		NextAction: &NextAction{Action: "merge_pr", PRURL: "https://github.com/x/y/pull/7"},
+	})
+
+	if len(au.appended) != 1 {
+		t.Fatalf("appended = %d entries, want 1", len(au.appended))
+	}
+	got := au.appended[0]
+	if got.Category != Category {
+		t.Errorf("Category = %q, want %q", got.Category, Category)
+	}
+	if got.RunID != runID || got.StageID == nil || *got.StageID != stageID {
+		t.Errorf("entry keyed to (%v, %v), want (%v, %v)", got.RunID, got.StageID, runID, stageID)
+	}
+	if got.ActorKind == nil || *got.ActorKind != audit.ActorSystem {
+		t.Errorf("ActorKind = %v, want system", got.ActorKind)
+	}
+	var p Advance
+	if err := json.Unmarshal(got.Payload, &p); err != nil {
+		t.Fatalf("payload unmarshal: %v", err)
+	}
+	if p.Rule != RuleChecksGreenAwaitingMerge || p.From != "review:awaiting_approval" || p.To != "awaiting_merge" {
+		t.Errorf("payload = %+v", p)
+	}
+	if p.NextAction == nil || p.NextAction.Action != "merge_pr" || p.NextAction.PRURL != "https://github.com/x/y/pull/7" {
+		t.Errorf("payload next_action = %+v", p.NextAction)
+	}
+}
+
+func TestEngineRecord_AppendErrorIsBestEffort(t *testing.T) {
+	au := &auditStub{writeErr: errors.New("db down")}
+	e := &Engine{Audit: au}
+	// Must not panic; the transition the entry documents already happened.
+	e.Record(context.Background(), uuid.New(), nil, Advance{Rule: RulePlanApprovedDispatch})
+}
+
+func TestEngineRecorded_DedupsByRuleAndStage(t *testing.T) {
+	au := &auditStub{}
+	e := &Engine{Audit: au}
+	ctx := context.Background()
+	runID := uuid.New()
+	stageID := uuid.New()
+	otherStage := uuid.New()
+
+	if e.Recorded(ctx, runID, &stageID, RuleReviewsSettledGate) {
+		t.Fatal("Recorded = true on an empty trail")
+	}
+	e.Record(ctx, runID, &stageID, Advance{Rule: RuleReviewsSettledGate})
+
+	if !e.Recorded(ctx, runID, &stageID, RuleReviewsSettledGate) {
+		t.Error("Recorded = false after Record for the same (stage, rule)")
+	}
+	if e.Recorded(ctx, runID, &stageID, RuleChecksGreenAwaitingMerge) {
+		t.Error("Recorded = true for a different rule")
+	}
+	if e.Recorded(ctx, runID, &otherStage, RuleReviewsSettledGate) {
+		t.Error("Recorded = true for a different stage")
+	}
+}
+
+func TestEngineRecorded_ListErrorFailsOpen(t *testing.T) {
+	au := &auditStub{listErr: errors.New("db down")}
+	e := &Engine{Audit: au}
+	if e.Recorded(context.Background(), uuid.New(), nil, RuleReviewsSettledGate) {
+		t.Fatal("Recorded = true on a read error; want false (a duplicate beats a suppressed trail)")
+	}
+}
+
+func TestEngine_NilSafe(t *testing.T) {
+	var e *Engine
+	e.Record(context.Background(), uuid.New(), nil, Advance{Rule: RuleMerge})
+	if e.Recorded(context.Background(), uuid.New(), nil, RuleMerge) {
+		t.Fatal("nil engine Recorded = true")
+	}
+}

@@ -1,0 +1,1086 @@
+package codex
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
+)
+
+// extractOutputSchema strips the non-deterministic `--output-schema <path>`
+// pair the structured-outputs change (#1324) appends to the codex argv, and
+// reads the schema file at <path> so a caller can assert it byte-equals
+// planreview.StrictVerdictSchemaJSON(). It MUST be called from inside the
+// Cmd-builder closure: invokeOnce removes the temp file via defer when it
+// returns, so the file only exists for the duration of the subprocess build/run.
+func extractOutputSchema(t *testing.T, args []string) (stripped []string, schema []byte) {
+	t.Helper()
+	i := slices.Index(args, "--output-schema")
+	if i < 0 || i+1 >= len(args) {
+		t.Fatalf("argv %q is missing the --output-schema <path> pair", args)
+	}
+	content, err := os.ReadFile(args[i+1])
+	if err != nil {
+		t.Fatalf("read --output-schema file %q: %v", args[i+1], err)
+	}
+	stripped = append(append([]string(nil), args[:i]...), args[i+2:]...)
+	return stripped, content
+}
+
+// assertSchemaFileMatches asserts the captured --output-schema file content
+// byte-equals the strict variant StrictVerdictSchemaJSON() the codex path writes
+// (#1330) — the lenient VerdictSchema() is rejected by codex strict mode.
+func assertSchemaFileMatches(t *testing.T, got []byte) {
+	t.Helper()
+	want, err := planreview.StrictVerdictSchemaJSON()
+	if err != nil {
+		t.Fatalf("StrictVerdictSchemaJSON: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("--output-schema file content = %s, want byte-equal to StrictVerdictSchemaJSON() = %s", got, want)
+	}
+}
+
+// secretAPIKey is the sentinel forwarded as OPENAI_API_KEY in the forwarding /
+// redaction tests; it must never appear in a surfaced error string.
+const secretAPIKey = "sk-test-codex-secret-DO-NOT-LEAK"
+
+// TestHelperProcess is the Go stdlib test-helper-process pattern: when
+// GO_HELPER_PROCESS=1 is set, this test pretends to be the `codex` binary and
+// emits a canned `codex exec --json` JSONL transcript driven by HELPER_MODE. The
+// real tests re-exec the test binary itself in place of the missing `codex`. The
+// JSONL event shapes here are pinned against the installed Codex CLI
+// (codex-cli 0.137.0) so a future CLI drift fails a test rather than silently
+// dropping the reviewer.
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GO_HELPER_PROCESS") != "1" {
+		return
+	}
+	defer os.Exit(0)
+
+	// A pinned, well-formed turn.completed usage line: 1234 raw input (incl.
+	// 100 cached) + 567 output + 33 reasoning → fresh InputTokens=1134
+	// (1234-100, the #1010 cache-exclusive contract), OutputTokens=600.
+	const usageLine = `{"type":"turn.completed","usage":{"input_tokens":1234,"cached_input_tokens":100,"output_tokens":567,"reasoning_output_tokens":33}}`
+
+	switch os.Getenv("HELPER_MODE") {
+	case "happy":
+		// A full single-turn transcript whose agent_message text is the verdict
+		// JSON, plus a turn.completed usage line.
+		fmt.Println(`{"type":"thread.started","thread_id":"t-1"}`)
+		fmt.Println(`{"type":"turn.started"}`)
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\"verdict\":\"approve\"}"}}`)
+		fmt.Println(usageLine)
+	case "happy_no_usage":
+		// agent_message but no turn.completed usage line → Known=false.
+		fmt.Println(`{"type":"thread.started","thread_id":"t-1"}`)
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\"verdict\":\"approve\"}"}}`)
+	case "multi_message":
+		// Two agent_message items: the FINAL one is the model's conclusion and
+		// must win. The first says reject, the last approve.
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\"verdict\":\"reject\"}"}}`)
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"verdict\":\"approve\"}"}}`)
+		fmt.Println(usageLine)
+	case "no_message":
+		// Only usage, never an agent_message → hard error (no verdict).
+		fmt.Println(`{"type":"thread.started","thread_id":"t-1"}`)
+		fmt.Println(usageLine)
+	case "raw_line":
+		// A non-JSON log line (Codex interleaves these on stdout) must be
+		// skipped fail-open, with the real verdict still decoded.
+		fmt.Println(`2026-06-08T21:46:01Z ERROR codex_core_skills::loader: warning`)
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\"verdict\":\"approve\"}"}}`)
+		fmt.Println(usageLine)
+	case "non_json_verdict":
+		// Valid transcript but the agent_message text is not JSON.
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"this is not json"}}`)
+	case "bad_verdict":
+		// Valid agent_message JSON, but verdict outside the closed set.
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\"verdict\":\"maybe\"}"}}`)
+	case "flaky_decode_bad":
+		// An agent_message whose text is structurally-malformed verdict JSON — a
+		// missing comma between members (`"approve" "concerns"`), the #901 class
+		// strict-then-repair planreview.DecodeVerdict cannot rescue. The JSONL
+		// line itself is valid; only the nested verdict body is malformed.
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\"verdict\":\"approve\" \"concerns\":[]}"}}`)
+		fmt.Println(usageLine)
+	case "fenced_escape_regex":
+		// The #739/#889 path: the agent_message text is a fenced verdict whose
+		// free_form quotes a regex with a lone `\-`. The fence-strip + escape
+		// repair in planreview.DecodeVerdict must still decode it. The fence and
+		// backslash are double-escaped here because the text is itself a JSON
+		// string value inside the JSONL line.
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"` + "```json\\n{\\\"verdict\\\":\\\"reject\\\",\\\"free_form\\\":\\\"redact ghs_[A-Za-z0-9_.\\\\-]{36,}\\\"}\\n```" + `"}}`)
+		fmt.Println(usageLine)
+	case "echo_cwd":
+		// The #995 workspace-bound probe: approve only when this child is
+		// running from an EMPTY directory distinct from the parent test
+		// process's cwd (passed via HELPER_PARENT_CWD) — i.e. the adapter set
+		// cmd.Dir to a fresh scratch dir, leaving the agentic sandbox nothing
+		// to read. The free_form carries the observed cwd for diagnosis.
+		verdict := "approve"
+		detail := ""
+		wd, err := os.Getwd()
+		switch {
+		case err != nil:
+			verdict, detail = "reject", "getwd failed: "+err.Error()
+		case wd == os.Getenv("HELPER_PARENT_CWD"):
+			verdict, detail = "reject", "cwd is the parent process cwd: "+wd
+		default:
+			if entries, rerr := os.ReadDir(wd); rerr != nil {
+				verdict, detail = "reject", "readdir failed: "+rerr.Error()
+			} else if len(entries) > 0 {
+				verdict, detail = "reject", fmt.Sprintf("cwd %s not empty: %d entries", wd, len(entries))
+			}
+		}
+		body, _ := json.Marshal(map[string]string{"verdict": verdict, "free_form": detail})
+		line, _ := json.Marshal(map[string]any{
+			"type": "item.completed",
+			"item": map[string]string{"id": "item_0", "type": "agent_message", "text": string(body)},
+		})
+		fmt.Println(string(line))
+		fmt.Println(usageLine)
+	case "echo_env":
+		// Approve only if the adapter forwarded the expected OPENAI_API_KEY;
+		// otherwise reject. Proves explicit key forwarding without ever printing
+		// the key value.
+		verdict := "reject"
+		if os.Getenv("OPENAI_API_KEY") == secretAPIKey {
+			verdict = "approve"
+		}
+		fmt.Printf(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\"verdict\":\"%s\"}"}}`+"\n", verdict)
+		fmt.Println(usageLine)
+	case "error":
+		// Non-zero exit stands in for a subprocess failure; a fixed,
+		// non-secret stderr line is folded into the diagnostic.
+		fmt.Fprintln(os.Stderr, "codex: model rate-limited")
+		os.Exit(1)
+	case "killed":
+		// Reproduce the #620 SIGKILL with empty stderr: surfaces as an
+		// *exec.ExitError with ctx.Err()==nil (the retryable external/OOM class).
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		select {}
+	case "schema_error":
+		// Reproduce the #1330 deterministic HTTP-4xx fault: codex emits an
+		// error event carrying the real message and a turn.failed event on
+		// STDOUT, then exits non-zero with no stderr diagnostic. Must be
+		// classified NON-retryable with the real message surfaced, NOT the
+		// transient external/OOM kill label.
+		fmt.Println(`{"type":"error","message":"stream error: unexpected status 400 Bad Request: invalid_json_schema: 'required' must include every key in properties"}`)
+		fmt.Println(`{"type":"turn.failed"}`)
+		os.Exit(1)
+	case "turn_failed_only":
+		// A bare turn.failed with NO preceding error line (no message): still a
+		// deterministic non-retryable fault, surfaced via the generic fallback
+		// detail rather than the external/OOM kill label.
+		fmt.Println(`{"type":"turn.failed"}`)
+		os.Exit(1)
+	case "version":
+		// The #1743 ProbeVersion probe: emit the canned version (HELPER_VERSION)
+		// with a leading blank line, surrounding whitespace, and a trailing noise
+		// line to exercise the first-non-empty-line trim.
+		fmt.Println("")
+		fmt.Println("  " + os.Getenv("HELPER_VERSION") + "  ")
+		fmt.Println("extra codex-cli banner line")
+	case "version_err":
+		// A `--version` that fails non-zero → ProbeVersion returns "unknown".
+		fmt.Fprintln(os.Stderr, "codex: unknown flag --version")
+		os.Exit(1)
+	case "slow":
+		// Sleep past a short Timeout so the per-attempt deadline fires and the
+		// child is killed with ctx.Err()==DeadlineExceeded (the timeout class,
+		// which must NOT be retried).
+		time.Sleep(5 * time.Second)
+	case "pipe_leak_group":
+		// The #1805 latent hang, group-kill arm: fork a grandchild that
+		// inherits this stdout pipe and holds it open, staying in this process
+		// GROUP; then this fake codex sleeps past the review deadline. A naive
+		// single-child kill would leave the grandchild holding the pipe and
+		// wedge cmd.Output(); procgroup.Harden's whole-group SIGKILL reaps both.
+		spawnGrandchild(false)
+		time.Sleep(timescale.D(30 * time.Second))
+	case "pipe_leak_escape":
+		// The #1805 latent hang, WaitDelay arm: fork a grandchild that ESCAPES
+		// this process group (self-setpgid) and holds the inherited stdout pipe,
+		// then exit immediately. The group kill cannot reach the escaped
+		// grandchild, so only cmd.WaitDelay can force-close the parent-side pipe
+		// fd — the branch whose forced return is a non-ExitError the timeout
+		// hoist must still classify.
+		spawnGrandchild(true)
+		// exit immediately (deferred os.Exit(0)), leaving the pipe held.
+	case "pipe_grandchild":
+		// The stdout-inheriting grandchild forked by the pipe_leak_* modes:
+		// record our pid so the driving test can assert reap/survival, then hold
+		// the inherited stdout open well past any deadline+grace.
+		if pf := os.Getenv("HELPER_GC_PIDFILE"); pf != "" {
+			_ = os.WriteFile(pf, []byte(strconv.Itoa(os.Getpid())), 0o600)
+		}
+		time.Sleep(timescale.D(30 * time.Second))
+	default:
+		fmt.Fprintln(os.Stderr, "unknown HELPER_MODE")
+		os.Exit(2)
+	}
+}
+
+// helperCommand returns a Cmd-builder that re-execs the test binary as the
+// `codex` stand-in, passing through HELPER_MODE.
+func helperCommand(mode string) func(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		c := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHelperProcess")
+		c.Env = append(os.Environ(),
+			"GO_HELPER_PROCESS=1",
+			"HELPER_MODE="+mode,
+		)
+		return c
+	}
+}
+
+// versionHelperCommand returns a Cmd-builder that re-execs the test binary as
+// the `codex` stand-in for a `--version` probe, emitting the given version
+// string via the HELPER_MODE=version transcript.
+func versionHelperCommand(version string) func(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		c := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHelperProcess")
+		c.Env = append(os.Environ(),
+			"GO_HELPER_PROCESS=1",
+			"HELPER_MODE=version",
+			"HELPER_VERSION="+version,
+		)
+		return c
+	}
+}
+
+func testConfig() Config {
+	return Config{
+		Binary:    "codex",
+		Model:     "gpt-5-codex",
+		MaxTokens: 4096,
+		Timeout:   5 * time.Second,
+	}
+}
+
+// countingHelperCommand wraps helperCommand to count Cmd-builder invocations —
+// i.e. how many subprocess attempts the retry loop made.
+func countingHelperCommand(mode string, attempts *int) func(ctx context.Context, name string, args ...string) *exec.Cmd {
+	build := helperCommand(mode)
+	return func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		*attempts++
+		return build(ctx, name, args...)
+	}
+}
+
+// flakyHelperCommand runs the `killed` mode on the first attempt (a transient
+// crash) and `happy` on every later attempt.
+func flakyHelperCommand(attempts *int) func(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		*attempts++
+		mode := "happy"
+		if *attempts == 1 {
+			mode = "killed"
+		}
+		return helperCommand(mode)(ctx, name, args...)
+	}
+}
+
+// flakyDecodeHelperCommand runs the `flaky_decode_bad` mode (a structurally-
+// malformed verdict body) on the first attempt and `happy` on every later
+// attempt. It drives the #901 decode-retry: a malformed roll must re-roll the
+// reviewer for fresh sampling. It lives here (the file owning the TestHelperProcess
+// fake-binary harness) so reviewer_test.go can reference it without a scope-drift
+// compile break.
+func flakyDecodeHelperCommand(attempts *int) func(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		*attempts++
+		mode := "happy"
+		if *attempts == 1 {
+			mode = "flaky_decode_bad"
+		}
+		return helperCommand(mode)(ctx, name, args...)
+	}
+}
+
+func clientWithMode(mode string) *Client {
+	c := NewClient(testConfig())
+	c.Cmd = helperCommand(mode)
+	return c
+}
+
+// spawnGrandchild re-execs the test binary as a stdout-inheriting grandchild of
+// the fake codex process (the pipe_grandchild mode). escape=true makes it its
+// own process-group leader so procgroup.Harden's kill(-pgid) misses it (the
+// WaitDelay path); escape=false leaves it in the fake codex's group so the group
+// kill reaps it. Used only inside TestHelperProcess (the fake-codex re-exec).
+func spawnGrandchild(escape bool) {
+	gc := exec.Command(os.Args[0], "-test.run=TestHelperProcess") //nolint:gosec // re-exec of the test binary itself
+	env := append(os.Environ(), "GO_HELPER_PROCESS=1", "HELPER_MODE=pipe_grandchild")
+	if pf := os.Getenv("HELPER_GC_PIDFILE"); pf != "" {
+		env = append(env, "HELPER_GC_PIDFILE="+pf)
+	}
+	gc.Env = env
+	gc.Stdout = os.Stdout // inherit the pipe write-end so it stays open after the fake codex dies
+	if escape {
+		gc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+	_ = gc.Start()
+}
+
+// countingPipeLeakHelper returns a Cmd-builder for a pipe_leak_* mode that
+// threads HELPER_GC_PIDFILE through to the fake codex (so the forked grandchild
+// records its pid) and counts subprocess attempts.
+func countingPipeLeakHelper(mode, pidfile string, attempts *int) func(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		*attempts++
+		c := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHelperProcess")
+		c.Env = append(os.Environ(),
+			"GO_HELPER_PROCESS=1",
+			"HELPER_MODE="+mode,
+			"HELPER_GC_PIDFILE="+pidfile,
+		)
+		return c
+	}
+}
+
+// setKillGrace overrides the package killGrace (the procgroup.Harden WaitDelay)
+// for a timing-sensitive test and returns a restore func.
+func setKillGrace(d time.Duration) func() {
+	prev := killGrace
+	killGrace = d
+	return func() { killGrace = prev }
+}
+
+// killPidFromFile best-effort SIGKILLs the pid recorded in pidfile — cleanup for
+// an escaped grandchild the group kill cannot reap.
+func killPidFromFile(pidfile string) {
+	if b, err := os.ReadFile(pidfile); err == nil {
+		if pid, perr := strconv.Atoi(string(b)); perr == nil && pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+}
+
+// pidAliveFromFile reports whether the pid recorded in pidfile is still live.
+func pidAliveFromFile(t *testing.T, pidfile string) bool {
+	t.Helper()
+	b, err := os.ReadFile(pidfile)
+	if err != nil {
+		t.Fatalf("read grandchild pidfile %s: %v", pidfile, err)
+	}
+	pid, err := strconv.Atoi(string(b))
+	if err != nil {
+		t.Fatalf("parse grandchild pid %q: %v", b, err)
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+
+// grandchildLivenessWait bounds how long a loaded CI runner may take to START
+// (fork/exec the grandchild and flush its pid file) or REAP (deliver the
+// group-kill signal and have the kernel remove the process) a helper process in
+// waitPidGone. This is spawn/reap liveness, NOT the kill-latency behavior under
+// test — raised from the stale 3s to the shared scaled 30s-base bound (parity
+// with claudecode), closing the second copy of the spawn race that produced the
+// 30.31s CI failure. A function, not a const, so the factor is read at call
+// time.
+func grandchildLivenessWait() time.Duration { return timescale.D(30 * time.Second) }
+
+// waitPidGone polls until the pid recorded in pidfile is gone, or fails the test.
+func waitPidGone(t *testing.T, pidfile string) {
+	t.Helper()
+	// Wait for the grandchild to have written its pid first.
+	var pid int
+	for deadline := time.Now().Add(grandchildLivenessWait()); time.Now().Before(deadline); {
+		if b, err := os.ReadFile(pidfile); err == nil {
+			if p, perr := strconv.Atoi(string(b)); perr == nil && p > 0 {
+				pid = p
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pid == 0 {
+		t.Fatalf("grandchild never wrote its pid to %s", pidfile)
+	}
+	for deadline := time.Now().Add(grandchildLivenessWait()); time.Now().Before(deadline); {
+		if syscall.Kill(pid, 0) != nil {
+			return // gone
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL) // best-effort cleanup on failure
+	t.Errorf("grandchild pid %d still alive — the group kill did not reap it", pid)
+}
+
+// TestInference_PipeLeakGroupKillTimeout is the #1805 group-kill arm through the
+// full Review()/Inference() path: a wedged fake codex holds an in-group
+// grandchild that inherited stdout, run under a genuine incoming context
+// DEADLINE. procgroup.Harden's whole-group SIGKILL reaps the grandchild so
+// cmd.Output() returns AT the deadline (not minutes later), the error is the
+// (timeout) classification, the deadline (not a bare cancel) is the trigger, the
+// attempt is not retried, and the grandchild is reaped.
+func TestInference_PipeLeakGroupKillTimeout(t *testing.T) {
+	pidfile := filepath.Join(t.TempDir(), "gc.pid")
+	// Every deadline-competing duration derives from timescale.D (base × the
+	// shared factor) so the discrimination ratios (bound/deadline,
+	// long-grace/bound, wedge/bound) hold at any factor while CI gains headroom.
+	defer setKillGrace(timescale.D(10 * time.Second))() // a long grace: group-kill must return well before it
+
+	var attempts int
+	c := NewClient(testConfig())
+	c.Cmd = countingPipeLeakHelper("pipe_leak_group", pidfile, &attempts)
+
+	ctx, cancel := context.WithTimeout(context.Background(), timescale.D(300*time.Millisecond))
+	defer cancel()
+
+	start := time.Now()
+	_, _, _, err := c.Inference(ctx, "review")
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected a timeout error from the wedged reviewer, got nil")
+	}
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("ctx.Err() = %v, want context.DeadlineExceeded (the deadline, not a bare cancel, must be the trigger)", ctx.Err())
+	}
+	if !strings.Contains(err.Error(), "timeout") {
+		t.Errorf("error = %q, want it labelled a timeout", err)
+	}
+	if elapsed > timescale.D(3*time.Second) {
+		t.Errorf("Inference took %s — the group kill should return at the deadline, not wait the 10s grace (the #1805 hang)", elapsed)
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 (a timeout must not be retried)", attempts)
+	}
+	waitPidGone(t, pidfile)
+}
+
+// TestInference_PipeLeakEscapedGroupWaitDelayTimeout is the #1805 WaitDelay arm
+// and the step-5 hoist guard: the fake codex forks a grandchild that ESCAPES its
+// group and holds the inherited stdout pipe, then exits. The group kill cannot
+// reach the escaped grandchild, so cmd.WaitDelay force-closes the parent pipe fd
+// and cmd.Output() returns a NON-ExitError (context.DeadlineExceeded). The
+// HOISTED ctx.Err() check must still classify this as a (timeout); the pre-hoist
+// in-ExitError-branch code would have mislabelled it a generic invocation
+// failure. The trigger is asserted to be a genuine deadline.
+func TestInference_PipeLeakEscapedGroupWaitDelayTimeout(t *testing.T) {
+	pidfile := filepath.Join(t.TempDir(), "gc.pid")
+	// Grace and deadline both derive from timescale.D so the WaitDelay path
+	// stays fast and the elapsed bound below preserves its ratio at any factor.
+	defer setKillGrace(timescale.D(300 * time.Millisecond))() // short grace so the WaitDelay path is fast
+	t.Cleanup(func() { killPidFromFile(pidfile) })
+
+	var attempts int
+	c := NewClient(testConfig())
+	c.Cmd = countingPipeLeakHelper("pipe_leak_escape", pidfile, &attempts)
+
+	ctx, cancel := context.WithTimeout(context.Background(), timescale.D(200*time.Millisecond))
+	defer cancel()
+
+	start := time.Now()
+	_, _, _, err := c.Inference(ctx, "review")
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected a timeout error from the WaitDelay-forced return, got nil")
+	}
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("ctx.Err() = %v, want context.DeadlineExceeded (the deadline must be the trigger, not a bare cancel)", ctx.Err())
+	}
+	if !strings.Contains(err.Error(), "timeout") {
+		t.Errorf("error = %q, want the WaitDelay-forced non-ExitError return still classified as a timeout (the step-5 hoist)", err)
+	}
+	if elapsed > timescale.D(5*time.Second) {
+		t.Errorf("Inference took %s — WaitDelay should force-close near deadline+grace, not hang on the escaped grandchild", elapsed)
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 (a timeout must not be retried)", attempts)
+	}
+	// The escaped grandchild really did survive the group kill (proving this is
+	// the WaitDelay path); cleanup kills it.
+	if !pidAliveFromFile(t, pidfile) {
+		t.Error("grandchild was reaped — it should have escaped the group and been force-closed via WaitDelay")
+	}
+}
+
+// TestClient_NewClientDefaults asserts NewClient defaults Binary and the retry
+// budget so production always retries a transient crash once.
+func TestClient_NewClientDefaults(t *testing.T) {
+	c := NewClient(Config{Model: "m"})
+	if c.cfg.Binary != DefaultBinary {
+		t.Errorf("Binary = %q, want %q", c.cfg.Binary, DefaultBinary)
+	}
+	if c.cfg.MaxRetries != 1 {
+		t.Errorf("MaxRetries = %d, want 1", c.cfg.MaxRetries)
+	}
+}
+
+// TestInference_HappyUsage asserts a well-formed transcript yields the verdict
+// text, the configured model, and summed usage with Known=true.
+func TestInference_HappyUsage(t *testing.T) {
+	text, model, usage, err := clientWithMode("happy").Inference(context.Background(), "review")
+	if err != nil {
+		t.Fatalf("Inference: %v", err)
+	}
+	if text != `{"verdict":"approve"}` {
+		t.Errorf("text = %q, want the agent_message verdict body", text)
+	}
+	if model != "gpt-5-codex" {
+		t.Errorf("model = %q, want gpt-5-codex", model)
+	}
+	if !usage.Known {
+		t.Error("Usage.Known = false, want true for a transcript with a turn.completed usage line")
+	}
+	// 1234 raw input (incl. 100 cached) → fresh 1134 per the cache-exclusive
+	// contract (#1010); 567 output + 33 reasoning = 600 output; one
+	// turn.completed line = 1 turn (#995).
+	if usage.InputTokens != 1134 || usage.OutputTokens != 600 {
+		t.Errorf("Usage = %+v, want {InputTokens:1134 OutputTokens:600 Known:true}", usage)
+	}
+	// codex's single cached_input_tokens maps to the cache READ bucket, with
+	// cache WRITE 0 (codex has no cache-write signal) (#1343).
+	if usage.CacheReadInputTokens != 100 || usage.CacheWriteInputTokens != 0 || usage.Turns != 1 {
+		t.Errorf("Usage = %+v, want CacheReadInputTokens=100 CacheWriteInputTokens=0 Turns=1", usage)
+	}
+	if got := usage.CachedInputTokens(); got != 100 {
+		t.Errorf("Usage.CachedInputTokens() = %d, want 100 (read 100 + write 0)", got)
+	}
+}
+
+// TestInference_UsageAbsentDegrades asserts a transcript with no turn.completed
+// usage line decodes with Known=false rather than erroring (#681/#682).
+func TestInference_UsageAbsentDegrades(t *testing.T) {
+	_, _, usage, err := clientWithMode("happy_no_usage").Inference(context.Background(), "review")
+	if err != nil {
+		t.Fatalf("Inference: %v", err)
+	}
+	if usage.Known {
+		t.Errorf("Usage.Known = true, want false when no usage line appeared; got %+v", usage)
+	}
+}
+
+// TestInference_FinalMessageWins asserts that with multiple agent_message items
+// the LAST one is returned as the verdict body.
+func TestInference_FinalMessageWins(t *testing.T) {
+	text, _, _, err := clientWithMode("multi_message").Inference(context.Background(), "review")
+	if err != nil {
+		t.Fatalf("Inference: %v", err)
+	}
+	if text != `{"verdict":"approve"}` {
+		t.Errorf("text = %q, want the FINAL agent_message body (approve)", text)
+	}
+}
+
+// TestInference_RawLineSkipped asserts a non-JSON log line interleaved on stdout
+// is skipped fail-open and the real verdict still decodes.
+func TestInference_RawLineSkipped(t *testing.T) {
+	text, _, usage, err := clientWithMode("raw_line").Inference(context.Background(), "review")
+	if err != nil {
+		t.Fatalf("Inference: %v", err)
+	}
+	if text != `{"verdict":"approve"}` {
+		t.Errorf("text = %q, want the verdict body despite the interleaved raw line", text)
+	}
+	if !usage.Known {
+		t.Error("Usage.Known = false, want true; the raw line must not drop the usage line")
+	}
+}
+
+// TestInference_NoAgentMessage asserts a transcript that never emits an
+// agent_message is a hard error (no verdict to decode), distinct from the
+// graceful Known=false usage degradation.
+func TestInference_NoAgentMessage(t *testing.T) {
+	_, _, _, err := clientWithMode("no_message").Inference(context.Background(), "review")
+	if err == nil {
+		t.Fatal("expected error when no agent_message is present, got nil")
+	}
+	if !strings.Contains(err.Error(), "no agent_message") {
+		t.Errorf("error = %q, want it to name the missing agent_message", err)
+	}
+}
+
+// TestInference_BinaryMissing asserts a missing binary maps to a precise,
+// non-retryable error naming the binary.
+func TestInference_BinaryMissing(t *testing.T) {
+	var attempts int
+	c := NewClient(testConfig())
+	c.cfg.Binary = "definitely-not-a-real-binary-xyz"
+	c.Cmd = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		attempts++
+		return exec.CommandContext(ctx, name, args...)
+	}
+	_, _, _, err := c.Inference(context.Background(), "review")
+	if err == nil {
+		t.Fatal("expected error for a missing binary, got nil")
+	}
+	if !strings.Contains(err.Error(), "binary not found") {
+		t.Errorf("error = %q, want it to name the missing binary", err)
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 (binary-missing must not be retried)", attempts)
+	}
+}
+
+// TestInference_TimeoutNotRetried asserts a per-attempt timeout fails fast: it
+// is labelled `timeout` and attempted EXACTLY ONCE even with MaxRetries=1 (#606).
+func TestInference_TimeoutNotRetried(t *testing.T) {
+	var attempts int
+	cfg := testConfig()
+	cfg.Timeout = 50 * time.Millisecond
+	c := NewClient(cfg)
+	c.Cmd = countingHelperCommand("slow", &attempts)
+
+	_, _, _, err := c.Inference(context.Background(), "review")
+	if err == nil {
+		t.Fatal("expected error from per-attempt timeout, got nil")
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 (a timeout must not be retried)", attempts)
+	}
+	if !strings.Contains(err.Error(), "timeout") {
+		t.Errorf("error = %q, want it labelled a timeout", err)
+	}
+}
+
+// TestInference_RetryRecovers asserts a first-attempt transient crash is retried
+// and the second attempt's verdict is returned (MaxRetries=1).
+func TestInference_RetryRecovers(t *testing.T) {
+	var attempts int
+	c := NewClient(testConfig())
+	c.Cmd = flakyHelperCommand(&attempts)
+
+	text, _, _, err := c.Inference(context.Background(), "review")
+	if err != nil {
+		t.Fatalf("Inference: %v", err)
+	}
+	if text != `{"verdict":"approve"}` {
+		t.Errorf("text = %q, want the recovered verdict body", text)
+	}
+	if attempts != 2 {
+		t.Errorf("attempts = %d, want 2 (one crash + one recovery)", attempts)
+	}
+}
+
+// TestInference_RetryExhausted asserts a persistently crashing subprocess is
+// retried up to the budget and the final diagnostic names the external/OOM cause
+// and an elapsed substring (MaxRetries=1 → exactly 2 tries).
+func TestInference_RetryExhausted(t *testing.T) {
+	var attempts int
+	c := NewClient(testConfig())
+	c.Cmd = countingHelperCommand("killed", &attempts)
+
+	_, _, _, err := c.Inference(context.Background(), "review")
+	if err == nil {
+		t.Fatal("expected error from exhausted retries, got nil")
+	}
+	if attempts != 2 {
+		t.Errorf("attempts = %d, want 2 (MaxRetries=1)", attempts)
+	}
+	if !strings.Contains(err.Error(), "external/OOM") {
+		t.Errorf("error = %q, want it to name the external/OOM cause", err)
+	}
+	if !strings.Contains(err.Error(), "after ") {
+		t.Errorf("error = %q, want it to carry an elapsed substring", err)
+	}
+}
+
+// TestInference_SchemaErrorNonRetryable asserts the #1330 classification fix:
+// a deterministic codex fault that arrives as an error/turn.failed event on
+// STDOUT (the invalid_json_schema HTTP-4xx class) is NON-retryable — attempted
+// exactly ONCE even with MaxRetries=1 — and surfaces codex's REAL message, NOT
+// the external/OOM kill label a stdout-less SIGKILL gets. Paired with
+// TestInference_RetryExhausted (killed → attempts==2, external/OOM), this proves
+// the two ExitError branches are distinguished by the presence of a stdout error
+// event.
+func TestInference_SchemaErrorNonRetryable(t *testing.T) {
+	var attempts int
+	c := NewClient(testConfig())
+	c.Cmd = countingHelperCommand("schema_error", &attempts)
+
+	_, _, _, err := c.Inference(context.Background(), "review")
+	if err == nil {
+		t.Fatal("expected error from a codex schema-error exit, got nil")
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 (a deterministic schema/4xx fault must not be retried)", attempts)
+	}
+	if !strings.Contains(err.Error(), "invalid_json_schema") {
+		t.Errorf("error = %q, want it to surface codex's real invalid_json_schema message", err)
+	}
+	if strings.Contains(err.Error(), "external/OOM") {
+		t.Errorf("error = %q, must NOT be mislabelled external/OOM (the #1330 misclassification)", err)
+	}
+}
+
+// TestInference_TurnFailedNoMessageNonRetryable covers the empty-message
+// fallback of the #1330 classification: a deterministic exit whose stdout
+// carries a bare turn.failed (no error line / message) is still NON-retryable
+// (attempts==1) and labelled with the generic "turn failure" detail rather than
+// external/OOM.
+func TestInference_TurnFailedNoMessageNonRetryable(t *testing.T) {
+	var attempts int
+	c := NewClient(testConfig())
+	c.Cmd = countingHelperCommand("turn_failed_only", &attempts)
+
+	_, _, _, err := c.Inference(context.Background(), "review")
+	if err == nil {
+		t.Fatal("expected error from a codex turn.failed exit, got nil")
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 (a deterministic turn.failed must not be retried)", attempts)
+	}
+	if strings.Contains(err.Error(), "external/OOM") {
+		t.Errorf("error = %q, must NOT be mislabelled external/OOM", err)
+	}
+	if !strings.Contains(err.Error(), "turn failure") {
+		t.Errorf("error = %q, want the generic turn-failure fallback detail", err)
+	}
+}
+
+// TestInference_StderrSurfaced asserts captured child stderr is folded into the
+// diagnostic error so a non-zero exit is not silently undiagnosable.
+func TestInference_StderrSurfaced(t *testing.T) {
+	c := NewClient(testConfig())
+	c.cfg.MaxRetries = 0
+	c.Cmd = helperCommand("error")
+
+	_, _, _, err := c.Inference(context.Background(), "review")
+	if err == nil {
+		t.Fatal("expected error from non-zero subprocess exit, got nil")
+	}
+	if !strings.Contains(err.Error(), "model rate-limited") {
+		t.Errorf("error = %q, want it to surface the child stderr", err)
+	}
+}
+
+// TestInference_ForwardsAPIKey asserts the configured APIKey reaches the child
+// as OPENAI_API_KEY: the fake binary approves only when it sees the sentinel.
+func TestInference_ForwardsAPIKey(t *testing.T) {
+	cfg := testConfig()
+	cfg.APIKey = secretAPIKey
+	c := NewClient(cfg)
+	c.Cmd = helperCommand("echo_env")
+
+	text, _, _, err := c.Inference(context.Background(), "review")
+	if err != nil {
+		t.Fatalf("Inference: %v", err)
+	}
+	if text != `{"verdict":"approve"}` {
+		t.Errorf("text = %q, want approve (the child must have seen the forwarded OPENAI_API_KEY)", text)
+	}
+}
+
+// TestInference_APIKeyNotLeakedInError asserts the forwarded OPENAI_API_KEY
+// value never appears in a surfaced error string, even on the stderr-folding
+// failure path.
+func TestInference_APIKeyNotLeakedInError(t *testing.T) {
+	cfg := testConfig()
+	cfg.APIKey = secretAPIKey
+	cfg.MaxRetries = 0
+	c := NewClient(cfg)
+	c.Cmd = helperCommand("error")
+
+	_, _, _, err := c.Inference(context.Background(), "review")
+	if err == nil {
+		t.Fatal("expected error from non-zero subprocess exit, got nil")
+	}
+	if strings.Contains(err.Error(), secretAPIKey) {
+		t.Errorf("error string leaked the API key: %q", err)
+	}
+}
+
+// TestInference_EmptyAPIKeyNotAnError asserts an empty APIKey is not an error:
+// the child inherits the host env and succeeds.
+func TestInference_EmptyAPIKeyNotAnError(t *testing.T) {
+	cfg := testConfig()
+	cfg.APIKey = ""
+	c := NewClient(cfg)
+	c.Cmd = helperCommand("happy")
+
+	_, _, _, err := c.Inference(context.Background(), "review")
+	if err != nil {
+		t.Fatalf("Inference with empty APIKey must not error: %v", err)
+	}
+}
+
+// TestInference_ArgvModelAndEffort asserts the config→argv boundary: Model and
+// ReasoningEffort are appended as `--model <m>` / `-c model_reasoning_effort=<e>`
+// only when set, both placed BEFORE the prompt positional (pinned by the exact
+// argv comparison after stripping the non-deterministic --output-schema pair),
+// and an all-empty config yields exactly the base argv — the inherit-host-default
+// regression guard. The returned model label must equal the configured (argv)
+// model, so label and reality match. The structured-outputs change (#1324)
+// always appends `--output-schema <path>`; the wantArgv slices are the argv with
+// that pair stripped, and the schema file content is asserted byte-equal to
+// VerdictSchemaJSON() separately.
+func TestInference_ArgvModelAndEffort(t *testing.T) {
+	const prompt = "review"
+	tests := []struct {
+		name     string
+		model    string
+		effort   string
+		wantArgv []string
+	}{
+		{
+			name:   "model and effort set",
+			model:  "gpt-5.5",
+			effort: "medium",
+			wantArgv: []string{
+				"exec", "--json", "--skip-git-repo-check",
+				"--model", "gpt-5.5",
+				"-c", "model_reasoning_effort=medium",
+				prompt,
+			},
+		},
+		{
+			name:  "model set only",
+			model: "gpt-5.5",
+			wantArgv: []string{
+				"exec", "--json", "--skip-git-repo-check",
+				"--model", "gpt-5.5",
+				prompt,
+			},
+		},
+		{
+			name:   "effort set only",
+			effort: "high",
+			wantArgv: []string{
+				"exec", "--json", "--skip-git-repo-check",
+				"-c", "model_reasoning_effort=high",
+				prompt,
+			},
+		},
+		{
+			name:     "both empty inherits host default",
+			wantArgv: []string{"exec", "--json", "--skip-git-repo-check", prompt},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Model = tt.model
+			cfg.ReasoningEffort = tt.effort
+			c := NewClient(cfg)
+			var captured []string
+			var capturedSchema []byte
+			build := helperCommand("happy")
+			c.Cmd = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				captured, capturedSchema = extractOutputSchema(t, args)
+				return build(ctx, name, args...)
+			}
+
+			_, model, _, err := c.Inference(context.Background(), prompt)
+			if err != nil {
+				t.Fatalf("Inference: %v", err)
+			}
+			if !slices.Equal(captured, tt.wantArgv) {
+				t.Errorf("argv (--output-schema pair stripped) = %q, want %q", captured, tt.wantArgv)
+			}
+			assertSchemaFileMatches(t, capturedSchema)
+			if model != tt.model {
+				t.Errorf("model label = %q, want the configured model %q", model, tt.model)
+			}
+		})
+	}
+}
+
+// TestParseStream_SumsMultipleTurns asserts usage is SUMMED across multiple
+// turn.completed lines rather than last-wins, including the #995
+// instrumentation: cached_input_tokens sums alongside and turns counts the
+// turn.completed lines, so a multi-turn agentic blowup is recorded data.
+// InputTokens is the FRESH count per the cache-exclusive contract (#1010):
+// summed raw input 175 minus summed cached 60 = 115.
+func TestParseStream_SumsMultipleTurns(t *testing.T) {
+	out := []byte(`{"type":"item.completed","item":{"type":"agent_message","text":"{\"verdict\":\"approve\"}"}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":30,"output_tokens":8,"reasoning_output_tokens":2}}
+{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":20,"output_tokens":4,"reasoning_output_tokens":1}}
+{"type":"turn.completed","usage":{"input_tokens":25,"cached_input_tokens":10,"output_tokens":2,"reasoning_output_tokens":0}}`)
+	text, usage, err := parseStream(out)
+	if err != nil {
+		t.Fatalf("parseStream: %v", err)
+	}
+	if text != `{"verdict":"approve"}` {
+		t.Errorf("text = %q, want the verdict body", text)
+	}
+	if usage.InputTokens != 115 || usage.OutputTokens != 17 || !usage.Known {
+		t.Errorf("Usage = %+v, want {InputTokens:115 OutputTokens:17 Known:true}", usage)
+	}
+	// The summed cached total (30+20+10) lands in the cache READ bucket, write 0
+	// (#1343); the accessor returns read+write = 60.
+	if usage.CacheReadInputTokens != 60 || usage.CacheWriteInputTokens != 0 {
+		t.Errorf("Usage cache split = read %d / write %d, want 60/0 (codex: read-only)", usage.CacheReadInputTokens, usage.CacheWriteInputTokens)
+	}
+	if got := usage.CachedInputTokens(); got != 60 {
+		t.Errorf("CachedInputTokens() = %d, want 60 (summed across turns)", got)
+	}
+	if usage.Turns != 3 {
+		t.Errorf("Turns = %d, want 3 (one per turn.completed line)", usage.Turns)
+	}
+}
+
+// TestParseStream_ClampsNegativeFresh pins the defensive clamp in the #1010
+// normalization: a stream whose summed cached_input_tokens exceeds the summed
+// raw input_tokens (malformed by the pinned codex-cli 0.137.0 semantics, where
+// cached is a subset of input) degrades to InputTokens=0 — a conservative
+// 0-fresh count, never a negative ledger figure.
+func TestParseStream_ClampsNegativeFresh(t *testing.T) {
+	out := []byte(`{"type":"item.completed","item":{"type":"agent_message","text":"{\"verdict\":\"approve\"}"}}
+{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":80,"output_tokens":4,"reasoning_output_tokens":1}}`)
+	_, usage, err := parseStream(out)
+	if err != nil {
+		t.Fatalf("parseStream: %v", err)
+	}
+	if usage.InputTokens != 0 {
+		t.Errorf("InputTokens = %d, want 0 (clamped: cached 80 > raw input 50)", usage.InputTokens)
+	}
+	if usage.CacheReadInputTokens != 80 || usage.CacheWriteInputTokens != 0 || usage.OutputTokens != 5 || !usage.Known {
+		t.Errorf("Usage = %+v, want {CacheReadInputTokens:80 CacheWriteInputTokens:0 OutputTokens:5 Known:true}", usage)
+	}
+}
+
+// TestInference_ScratchDirWorkspace pins the #995 workspace bound: the codex
+// subprocess runs from a fresh EMPTY scratch directory distinct from the
+// fishhawkd process cwd (verified by the child itself via the echo_cwd probe),
+// the prompt remains the SOLE positional argument (the composed context the
+// reviewer receives is exactly the server-built prompt — nothing rides in via
+// argv), and the scratch dir is removed after the invocation.
+func TestInference_ScratchDirWorkspace(t *testing.T) {
+	const prompt = "review this plan"
+	parentCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	t.Setenv("HELPER_PARENT_CWD", parentCwd)
+
+	c := NewClient(testConfig())
+	var capturedArgs []string
+	var capturedSchema []byte
+	var capturedCmd *exec.Cmd
+	build := helperCommand("echo_cwd")
+	c.Cmd = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		capturedArgs, capturedSchema = extractOutputSchema(t, args)
+		capturedCmd = build(ctx, name, args...)
+		return capturedCmd
+	}
+
+	text, _, _, err := c.Inference(context.Background(), prompt)
+	if err != nil {
+		t.Fatalf("Inference: %v", err)
+	}
+	// The child approves only when its observed cwd is an empty directory
+	// distinct from the parent cwd; its free_form names the failure cause. The
+	// #1324 schema temp file lives in os.TempDir(), NOT the scratch cwd, so the
+	// empty-cwd bound holds — this assertion also guards that placement.
+	if !strings.Contains(text, `"verdict":"approve"`) {
+		t.Errorf("child cwd probe rejected the workspace: %s", text)
+	}
+	// The prompt is the sole positional arg, after the pinned flag set (the
+	// non-deterministic --output-schema <path> pair is stripped by
+	// extractOutputSchema, and its file content is asserted separately).
+	wantArgv := []string{
+		"exec", "--json", "--skip-git-repo-check",
+		"--model", "gpt-5-codex",
+		prompt,
+	}
+	if !slices.Equal(capturedArgs, wantArgv) {
+		t.Errorf("argv (--output-schema pair stripped) = %q, want %q", capturedArgs, wantArgv)
+	}
+	assertSchemaFileMatches(t, capturedSchema)
+	// cmd.Dir was pointed at a scratch dir, not inherited (empty) or the
+	// process cwd — and the deferred cleanup removed it.
+	if capturedCmd.Dir == "" {
+		t.Fatal("cmd.Dir is unset — the child inherits the fishhawkd cwd (the #995 unbounded-workspace regression)")
+	}
+	if capturedCmd.Dir == parentCwd {
+		t.Errorf("cmd.Dir = %q is the process cwd, want a fresh scratch dir", capturedCmd.Dir)
+	}
+	if _, serr := os.Stat(capturedCmd.Dir); !os.IsNotExist(serr) {
+		t.Errorf("scratch dir %q still exists after the invocation (stat err = %v), want it removed", capturedCmd.Dir, serr)
+	}
+}
+
+// TestInference_ScratchDirFailureFailsClosed asserts the MkdirTemp-failure
+// branch FAILS CLOSED (#995 approval condition): when the scratch workspace
+// cannot be created, the invocation errors before the subprocess is ever
+// spawned — a review that silently regained an unbounded workspace would
+// defeat the bound. The per-invocation failure degrades the advisory review
+// gracefully server-side (#955 path).
+func TestInference_ScratchDirFailureFailsClosed(t *testing.T) {
+	// os.MkdirTemp("", ...) resolves os.TempDir() from $TMPDIR per call on
+	// Unix; pointing it at a missing directory forces the failure.
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+
+	var attempts int
+	c := NewClient(testConfig())
+	c.Cmd = countingHelperCommand("happy", &attempts)
+
+	_, _, _, err := c.Inference(context.Background(), "review")
+	if err == nil {
+		t.Fatal("expected error when the scratch dir cannot be created, got nil (fail-open regression)")
+	}
+	if !strings.Contains(err.Error(), "scratch workspace dir") {
+		t.Errorf("error = %q, want it to name the scratch workspace dir", err)
+	}
+	if attempts != 0 {
+		t.Errorf("attempts = %d, want 0 (the subprocess must never spawn without the workspace bound)", attempts)
+	}
+}
+
+// TestProbeVersion_ReturnsTrimmedFirstLine asserts ProbeVersion returns the
+// trimmed first non-empty line of `<binary> --version` output (#1743) — the
+// free-form version string the server-side guard feeds to
+// spec.MatchAgentVersionRange — ignoring a leading blank line, surrounding
+// whitespace, and trailing banner noise.
+func TestProbeVersion_ReturnsTrimmedFirstLine(t *testing.T) {
+	c := NewClient(testConfig())
+	c.Cmd = versionHelperCommand("0.30.5 (codex-cli)")
+	if got := c.ProbeVersion(context.Background()); got != "0.30.5 (codex-cli)" {
+		t.Errorf("ProbeVersion = %q, want the trimmed first non-empty line %q", got, "0.30.5 (codex-cli)")
+	}
+}
+
+// TestProbeVersion_NonZeroExitReturnsUnknown asserts a `--version` that exits
+// non-zero degrades to "unknown" (uncomparable → the guard proceeds, never
+// blocks a review on a probe failure).
+func TestProbeVersion_NonZeroExitReturnsUnknown(t *testing.T) {
+	c := NewClient(testConfig())
+	c.Cmd = helperCommand("version_err")
+	if got := c.ProbeVersion(context.Background()); got != "unknown" {
+		t.Errorf("ProbeVersion = %q, want unknown on a non-zero --version exit", got)
+	}
+}
+
+// TestProbeVersion_BinaryMissingReturnsUnknown asserts a missing binary degrades
+// to "unknown" rather than surfacing an error — the probe never fails the
+// review dispatch on its own.
+func TestProbeVersion_BinaryMissingReturnsUnknown(t *testing.T) {
+	c := NewClient(testConfig())
+	c.cfg.Binary = "definitely-not-a-real-binary-xyz"
+	c.Cmd = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, name, args...)
+	}
+	if got := c.ProbeVersion(context.Background()); got != "unknown" {
+		t.Errorf("ProbeVersion = %q, want unknown when the binary is missing", got)
+	}
+}
+
+// TestReviewerProbeVersion_ForwardsToClient asserts the Reviewer forwards
+// ProbeVersion to its underlying Client (#1743) — the method the server-side
+// guard type-asserts on the resolved server.PlanReviewer.
+func TestReviewerProbeVersion_ForwardsToClient(t *testing.T) {
+	r := NewReviewer(testConfig())
+	r.client.Cmd = versionHelperCommand("0.42.0")
+	if got := r.ProbeVersion(context.Background()); got != "0.42.0" {
+		t.Errorf("Reviewer.ProbeVersion = %q, want it to forward the client probe (%q)", got, "0.42.0")
+	}
+}

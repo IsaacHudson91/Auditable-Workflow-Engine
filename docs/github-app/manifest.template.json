@@ -1,0 +1,42 @@
+{
+  "name": "Fishhawk",
+  "url": "{{BACKEND_URL}}",
+  "description": "Workflow + governance layer for AI-driven software changes. See https://github.com/kuhlman-labs/fishhawk.",
+  "public": false,
+  "redirect_url": "{{BACKEND_URL}}/v0/auth/github/manifest-callback",
+  "callback_urls": [
+    "{{BACKEND_URL}}/v0/auth/github/callback"
+  ],
+  "request_oauth_on_install": false,
+  "setup_on_update": false,
+  "hook_attributes": {
+    "url": "{{WEBHOOK_URL}}",
+    "active": true
+  },
+  "default_permissions": {
+    "actions": "write",
+    "contents": "write",
+    "issues": "write",
+    "pull_requests": "write",
+    "checks": "write",
+    "workflows": "write",
+    "members": "read",
+    "metadata": "read",
+    "administration": "read",
+    "organization_projects": "write"
+  },
+  "default_events": [
+    "issues",
+    "issue_comment",
+    "pull_request",
+    "pull_request_review",
+    "push",
+    "workflow_run",
+    "check_run",
+    "check_suite",
+    "branch_protection_rule",
+    "repository_ruleset",
+    "installation",
+    "installation_repositories"
+  ]
+}

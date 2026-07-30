@@ -1,0 +1,483 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/webhook"
+)
+
+// HandleApprovalCommand implements webhook.ApprovalCommandHandler
+// for /fishhawk approve and /fishhawk reject (#238). Mirrors the
+// HTTP approval handler's checks (role authorization, blocking-
+// check enforcement, state-machine advance, orchestrator dispatch)
+// but addresses the result in the issue conversation rather than
+// an HTTP response.
+//
+// The handler is intentionally conservative on errors: every path
+// posts a reply comment so the reviewer always sees what happened,
+// and returns nil to the caller so the webhook receiver doesn't
+// surface 5xx for a slash-command flap. Best-effort throughout —
+// the SPA approval path remains the canonical surface; this is a
+// companion for the demo loop.
+func (s *Server) HandleApprovalCommand(ctx context.Context, p webhook.ApprovalCommandParams) error {
+	if !s.approvalCommandConfigured() {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
+			"slash-command approval skipped: deps incomplete",
+			slog.String("repo", p.Repo),
+			slog.Int("issue", p.IssueNumber),
+		)
+		return nil
+	}
+
+	decision, ok := decodeMatchAction(p.Decision)
+	if !ok {
+		// Defense-in-depth: matchIssueComment shouldn't pass
+		// anything other than approve / reject through to here.
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"slash-command approval received unrecognized decision",
+			slog.String("decision", string(p.Decision)))
+		return nil
+	}
+
+	subject := namespacedApproverSubject(p.Forge, p.SenderLogin)
+	if p.SenderLogin == "" {
+		s.replyApproval(ctx, p, "Cannot approve: comment is missing sender identity (no GitHub login).")
+		return nil
+	}
+
+	// Reply-comment approvals (E17.3 / #338) skip silently on every
+	// "no, this comment isn't an approval" branch — an operator who
+	// types "+1 yes I agree" on an issue thread that happens not to
+	// have a Fishhawk plan should not get an unsolicited reply.
+	// Slash-command approvals keep their explicit help replies; the
+	// reviewer typed a deliberate command.
+	silent := p.Source == webhook.ApprovalSourceReplyComment
+
+	runRow, stage, found, err := s.findAwaitingApprovalStage(ctx, p.Forge, p.Repo, p.IssueNumber)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"slash-command approval: run lookup failed",
+			slog.String("repo", p.Repo),
+			slog.Int("issue", p.IssueNumber),
+			slog.String("error", err.Error()))
+		if silent {
+			return nil
+		}
+		s.replyApproval(ctx, p, "Could not look up the run for this issue. Try the dashboard.")
+		return nil
+	}
+	if !found {
+		if silent {
+			return nil
+		}
+		s.replyApproval(ctx, p, fmt.Sprintf("No stage on this issue's run is awaiting approval. (Subject: @%s)", subject))
+		return nil
+	}
+
+	// ADR-018 (#311, #313): review-stage approval is owned by GitHub.
+	// The PR merge event (#312) advances the stage; branch protection's
+	// required-reviewers enforces the approver list. Reply with a help
+	// message pointing at the PR rather than submitting an approval.
+	// Plan-stage slash approvals continue to work. Reply-comment
+	// approvals skip silently: the operator wasn't necessarily talking
+	// about the review stage either.
+	if stage.Type == run.StageTypeReview {
+		if silent {
+			return nil
+		}
+		s.replyApproval(ctx, p, reviewStageHelpReply(runRow, subject))
+		return nil
+	}
+
+	if msg, allowed := s.authorizeSlashApprover(ctx, stage, subject); !allowed {
+		if silent {
+			// Reply-comment approvals (E17.4 / #339) from a
+			// non-approver are silently dropped: a random "+1"
+			// from a passerby shouldn't get a help reply explaining
+			// the role-resolution failure. The slash path keeps its
+			// help reply — the reviewer typed a deliberate command.
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelDebug,
+				"reply-comment approval: unauthorized approver, skipping",
+				slog.String("repo", p.Repo),
+				slog.Int("issue", p.IssueNumber),
+				slog.String("subject", subject))
+			return nil
+		}
+		s.replyApproval(ctx, p, msg)
+		return nil
+	}
+
+	// ADR-017 (#249, #253): the approval gate no longer reads
+	// stage_check state. Reviewers approve based on plan + diff;
+	// GitHub branch protection blocks the merge until the required
+	// checks (including fishhawk_audit_complete, published per
+	// #231) report green.
+
+	var commentPtr *string
+	if p.Comment != "" {
+		c := p.Comment
+		commentPtr = &c
+	}
+
+	res, err := s.cfg.ApprovalRepo.Submit(ctx, approval.SubmitParams{
+		StageID:         stage.ID,
+		ApproverSubject: subject,
+		Decision:        decision,
+		Comment:         commentPtr,
+		Surface:         approvalSurfaceForSource(p.Source),
+	})
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelError,
+			"slash-command approval: submit failed",
+			slog.String("stage_id", stage.ID.String()),
+			slog.String("error", err.Error()))
+		if silent {
+			return nil
+		}
+		s.replyApproval(ctx, p, "Could not record the approval. Try the dashboard.")
+		return nil
+	}
+	if !res.Inserted {
+		// A previous submission from the same approver already
+		// settled the gate. Reply-comment approvals (E17.4 / #339)
+		// rely on the existing dedup as an idempotency guarantee:
+		// a duplicate "+1" from the same reviewer is a no-op.
+		// Slash commands surface the prior decision so the
+		// reviewer who deliberately typed the command knows what
+		// happened.
+		if silent {
+			return nil
+		}
+		s.replyApproval(ctx, p, fmt.Sprintf("@%s already submitted a `%s` decision on this stage; the prior decision wins.", subject, res.Approval.Decision))
+		return nil
+	}
+
+	advanced, err := s.advanceStage(ctx, stage.ID, decision)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelError,
+			"slash-command approval: advance stage failed",
+			slog.String("stage_id", stage.ID.String()),
+			slog.String("error", err.Error()))
+		if silent {
+			return nil
+		}
+		s.replyApproval(ctx, p, "Approval recorded but the run could not advance. Check the dashboard.")
+		return nil
+	}
+
+	s.writeSlashApprovalAudit(ctx, advanced, res.Approval, p.Comment)
+
+	if s.cfg.Orchestrator != nil {
+		if _, err := s.cfg.Orchestrator.Advance(ctx, advanced.RunID); err != nil {
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelError,
+				"slash-command approval: orchestrator advance failed",
+				slog.String("run_id", advanced.RunID.String()),
+				slog.String("stage_id", advanced.ID.String()),
+				slog.String("error", err.Error()))
+			// Don't unwind — the gate decision is recorded.
+		}
+	}
+
+	// Plan-comment re-render (#377): a plan-stage approve or
+	// reject re-fires the plan-on-issue hook, which edits the
+	// existing comment in place and appends a `_Status:_` footer
+	// naming the actor. Replaces the retired NotifyPlanApproved
+	// broadcast (#274). The per-sender slash reply below still
+	// covers the sender's own typed-command confirmation.
+	if advanced.Type == run.StageTypePlan {
+		s.notifyPlanReady(ctx, advanced.RunID, advanced)
+	}
+
+	if !silent {
+		// Reply-comment approvals (E17.4 / #339) skip the per-call
+		// success reply because the typed `+1` IS the user's
+		// confirmation. Slash-command callers still get the
+		// named-stage reply since their command had no inherent
+		// "you said it" feedback. Plan-stage approvals also get
+		// the plan-comment edit above (the broadcast equivalent).
+		s.replyApproval(ctx, p, formatSuccessReply(decision, subject, runRow.ID, advanced))
+	}
+
+	// Sticky status comment (E20.4 / #330). Mirrors the HTTP
+	// approval path: every approval (approve / reject, any stage
+	// type) updates the sticky comment.
+	s.notifyStatusUpdate(ctx, advanced.RunID, "slash_approval")
+	return nil
+}
+
+// approvalCommandConfigured returns true when every dependency the
+// slash-command handler needs is wired. Skipping cleanly when
+// something's missing keeps the dispatcher's "ApprovalHandler is
+// nil → silently skip" promise honest even if the handler is
+// wired but its deps aren't.
+func (s *Server) approvalCommandConfigured() bool {
+	return s.cfg.RunRepo != nil &&
+		s.cfg.ApprovalRepo != nil &&
+		s.cfg.AuditRepo != nil &&
+		s.issueNotifier != nil
+}
+
+// findAwaitingApprovalStage resolves (repo, issue_number) to the
+// most-recent non-terminal run + its single awaiting-approval
+// stage. Returns (run, stage, true, nil) on a hit; (nil, nil,
+// false, nil) when no eligible stage exists. v0 has at most one
+// awaiting-approval stage per run; the issue body's "out of scope:
+// per-stage targeting" note documents that decision.
+//
+// Implementation pulls a bounded slice of recent runs via
+// ListRuns(filter{Repo}) and filters in Go for the matching
+// trigger_ref. For v0 cardinality (small handful of runs per repo
+// per issue) this is faster than another sqlc query + index. If
+// repo cardinality grows past 200 active runs, swap in a focused
+// query.
+func (s *Server) findAwaitingApprovalStage(ctx context.Context, approvalForge, repo string, issueNumber int) (*run.Run, *run.Stage, bool, error) {
+	triggerRef := fmt.Sprintf("issue:%d", issueNumber)
+	runs, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{
+		Repo:  repo,
+		Limit: 200,
+	})
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("list runs: %w", err)
+	}
+	for _, r := range runs {
+		if r.TriggerRef == nil || *r.TriggerRef != triggerRef {
+			continue
+		}
+		if !forgeMatchesRun(approvalForge, r) {
+			// Cross-forge refusal (E45.19 / #2036): an approval sourced
+			// from a different forge than the run must not act on its
+			// gate. Runs carry no forge column yet (#1861), so every
+			// existing run is GitHub-sourced — a GitLab-sourced approval
+			// whose repo string + issue number collide with a GitHub run
+			// falls through here and matches nothing.
+			continue
+		}
+		if r.State.IsTerminal() {
+			continue
+		}
+		stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, r.ID)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("list stages: %w", err)
+		}
+		for _, st := range stages {
+			if st.State == run.StageStateAwaitingApproval {
+				return r, st, true, nil
+			}
+		}
+	}
+	return nil, nil, false, nil
+}
+
+// normalizeForge canonicalizes an approval's source forge for
+// comparison. Empty and "github" both mean GitHub — the legacy
+// default the dispatcher leaves empty for GitHub events — so they
+// normalize to the same canonical value. Any other value (e.g.
+// webhook.ForgeGitLab) passes through verbatim.
+func normalizeForge(f string) string {
+	if f == "" || f == "github" {
+		return "github"
+	}
+	return f
+}
+
+// forgeMatchesRun reports whether an approval sourced from
+// approvalForge may act on run r. Runs carry no forge column yet
+// (#1861 wires GitLab run creation), so every existing run is
+// GitHub-sourced: the helper matches only when the approval's
+// normalized forge is GitHub. This is the #1861 seam — once runs
+// gain a forge discriminator, the fixed "github" here becomes
+// r's own forge.
+func forgeMatchesRun(approvalForge string, _ *run.Run) bool {
+	return normalizeForge(approvalForge) == "github"
+}
+
+// namespacedApproverSubject renders the approver identity used for
+// authorization, persistence, and audit. A GitHub approval (empty /
+// "github" forge) keeps the bare login so nothing about the existing
+// GitHub path changes. Any other forge prefixes the login with the
+// forge id (e.g. "gitlab:username") so a GitLab user sharing a GitHub
+// approver's login cannot string-collide in RoleResolver.CanApprove
+// (E45.19 / #2036).
+func namespacedApproverSubject(forgeID, login string) string {
+	if normalizeForge(forgeID) == "github" {
+		return login
+	}
+	return forgeID + ":" + login
+}
+
+// replyScope resolves the notifier scope for an approval reply.
+// Mirrors Event.credentialScope(): a non-empty CredentialRef (the
+// GitLab path) wraps verbatim via forge.FromRef; otherwise the GitHub
+// installation-id wrapper is used, leaving the GitHub reply path
+// byte-for-byte unchanged (E45.19 / #2036).
+func replyScope(p webhook.ApprovalCommandParams) forge.CredentialScope {
+	if p.CredentialRef != "" {
+		return forge.FromRef(p.CredentialRef)
+	}
+	return forge.FromGitHubInstallationID(p.InstallationID)
+}
+
+// authorizeSlashApprover wraps the role-resolver check into a non-
+// HTTP shape. Returns (replyMsg, false) on denial; ("", true) on
+// allow. Mirrors the HTTP handler's best-effort posture: a
+// resolver / spec-fetch failure logs but allows the submission, so
+// transient GitHub flaps don't black-hole the gate.
+func (s *Server) authorizeSlashApprover(ctx context.Context, stage *run.Stage, subject string) (string, bool) {
+	if s.cfg.RoleResolver == nil {
+		return "", true
+	}
+	gate, err := s.fetchGateForStage(ctx, stage)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"slash-command approval: fetch gate failed",
+			slog.String("stage_id", stage.ID.String()),
+			slog.String("error", err.Error()))
+		return "", true // best-effort allow
+	}
+	if gate == nil || gate.approvers == nil {
+		// No approval gate on the stage. Treat as allowed —
+		// matches the HTTP handler's posture for stages without
+		// an explicit approvers block.
+		return "", true
+	}
+	allowed, err := s.cfg.RoleResolver.CanApprove(ctx, gate.scope, gate.approvers, gate.roles, subject)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"slash-command approval: role resolution failed",
+			slog.String("stage_id", stage.ID.String()),
+			slog.String("subject", subject),
+			slog.String("error", err.Error()))
+		return "", true // best-effort allow
+	}
+	if !allowed {
+		return fmt.Sprintf("Cannot approve: @%s is not in this stage's approvers list.", subject), false
+	}
+	return "", true
+}
+
+// writeSlashApprovalAudit mirrors writeApprovalAudit's chain entry
+// — same category, same payload shape — so audit consumers don't
+// care which surface produced the row.
+func (s *Server) writeSlashApprovalAudit(ctx context.Context, stage *run.Stage, app *approval.Approval, comment string) {
+	systemKind := audit.ActorKind("user")
+	approver := app.ApproverSubject
+	auditPayload := map[string]any{
+		"stage_id": stage.ID.String(),
+		"decision": string(app.Decision),
+		"surface":  string(app.Surface),
+		"approver": approver,
+	}
+	if app.Decision == approval.DecisionReject && comment != "" {
+		auditPayload["rejection_comment"] = comment
+	}
+	if app.Decision == approval.DecisionApprove && comment != "" {
+		auditPayload["comment"] = comment
+	}
+	payload, _ := json.Marshal(auditPayload)
+	if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+		RunID:        stage.RunID,
+		StageID:      &stage.ID,
+		Timestamp:    time.Now().UTC(),
+		Category:     "approval_submitted",
+		ActorKind:    &systemKind,
+		ActorSubject: &approver,
+		Payload:      payload,
+	}); err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelError,
+			"slash-command approval: audit append failed",
+			slog.String("run_id", stage.RunID.String()),
+			slog.String("stage_id", stage.ID.String()),
+			slog.String("error", err.Error()))
+	}
+}
+
+// replyApproval posts a reply comment to the issue using the
+// existing issuecomment notifier. Best-effort: a GitHub failure
+// here is logged but doesn't unwind — the approval (or refusal)
+// is already recorded server-side.
+func (s *Server) replyApproval(ctx context.Context, p webhook.ApprovalCommandParams, body string) {
+	if s.issueNotifier == nil {
+		return
+	}
+	if err := s.issueNotifier.NotifySlashApprovalReply(ctx, issuecomment.SlashApprovalReply{
+		Repo:        p.Repo,
+		Scope:       replyScope(p),
+		IssueNumber: p.IssueNumber,
+		Body:        body,
+	}); err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"slash-command approval: reply comment failed",
+			slog.String("repo", p.Repo),
+			slog.Int("issue", p.IssueNumber),
+			slog.String("error", err.Error()))
+	}
+}
+
+// approvalSurfaceForSource maps the dispatcher's ApprovalSource onto
+// the approval.Surface stamped on the persisted row. The two paths
+// stay distinguishable in the audit log so a post-hoc reviewer can
+// tell a deliberate slash command from a reply-pattern "+1".
+//
+// Empty / unknown sources default to SurfaceGitHubComment to match
+// pre-E17.4 behavior — defensive against any future caller that
+// fails to set Source.
+func approvalSurfaceForSource(src webhook.ApprovalSource) approval.Surface {
+	if src == webhook.ApprovalSourceReplyComment {
+		return approval.SurfaceGitHubReplyComment
+	}
+	return approval.SurfaceGitHubComment
+}
+
+// decodeMatchAction translates the dispatcher's tagged action into
+// an approval.Decision. Returns false for anything that isn't an
+// approve / reject — defense in depth against the dispatcher
+// passing an unexpected value.
+func decodeMatchAction(a webhook.MatchAction) (approval.Decision, bool) {
+	switch a {
+	case webhook.MatchActionApprove:
+		return approval.DecisionApprove, true
+	case webhook.MatchActionReject:
+		return approval.DecisionReject, true
+	}
+	return "", false
+}
+
+// reviewStageHelpReply is the slash-approval response when the
+// reviewer targets a review stage. ADR-018 / #313 moved review-
+// stage approval onto GitHub; the help text points at the PR
+// (when the run row has one stamped) so the reviewer's next action
+// is one click away.
+func reviewStageHelpReply(runRow *run.Run, subject string) string {
+	if runRow != nil && runRow.PullRequestURL != nil && *runRow.PullRequestURL != "" {
+		return fmt.Sprintf("Review-stage approval is recorded from GitHub's PR surface. Approve or merge the PR to advance the stage: %s (caller: @%s)",
+			*runRow.PullRequestURL, subject)
+	}
+	return fmt.Sprintf("Review-stage approval is recorded from GitHub's PR surface — approve or merge the PR to advance the stage. (Caller: @%s)", subject)
+}
+
+// formatSuccessReply renders the celebratory reply on approve /
+// reject success. Includes the run ID's short prefix so a
+// reviewer scrolling old issues sees which run a comment refers
+// to without cross-referencing.
+func formatSuccessReply(decision approval.Decision, subject string, runID uuid.UUID, stage *run.Stage) string {
+	verb := "Approved"
+	if decision == approval.DecisionReject {
+		verb = "Rejected"
+	}
+	short := runID.String()
+	if len(short) >= 8 {
+		short = short[:8]
+	}
+	return fmt.Sprintf("%s by @%s. Stage `%s` advanced for run `%s`.", verb, subject, stage.Type, short)
+}

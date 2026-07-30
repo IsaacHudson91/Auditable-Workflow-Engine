@@ -1,0 +1,1743 @@
+// Package gitops contains the runner's git-write surface: create a
+// branch, commit any agent edits, push to origin, and open a PR via
+// GitHub's REST API. Distinct from internal/gitdiff (which is
+// read-only and produces a constraint.Diff) because the write path
+// is opinionated about author identity, branch naming, and the
+// shape of the resulting pull-request artifact.
+//
+// Push auth, when a run token is supplied, is applied PER-INVOCATION as
+// process-scoped git configuration rather than written to any config file.
+// authConfigEnv builds GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n
+// entries (git >= 2.31) that set `http.<host>.extraheader` for the duration of
+// exactly the git commands that talk to the remote with the token (the fetch
+// paths, observeRemoteHead's ls-remote, and the push). The first entry resets
+// the extra-header list to empty (git-config(1): an empty value clears it),
+// neutralizing any persisted or ambient extraheader — e.g. one actions/checkout
+// wrote — so it cannot ride along as a duplicate Authorization header (the
+// #199/#200 failure); the second sets the fresh Basic-auth header. The token
+// stays off argv (env, not `-c`), preserving the no-command-line-credential
+// discipline, and NOTHING is written to any config file, so there is no cleanup
+// to guarantee on ANY exit path — including SIGKILL. This is the #1933 fix: the
+// former persistent `git config --local` write leaked the ~1h-TTL token into
+// the operator's shared $GIT_COMMON_DIR/config, where it outlived the run and
+// broke every subsequent operator HTTPS git op with a 401. When no run token is
+// supplied, auth is the calling environment's responsibility — in the hosted
+// Actions flow (#201) actions/checkout's own extraheader authenticates, and for
+// local-dev / bare-repo tests file-path remotes need no auth at all. PR
+// creation (OpenPR) takes its token directly because GitHub's REST API needs an
+// explicit `Authorization: Bearer <token>`.
+package gitops
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+// DefaultRemote is the git remote ShipBranch pushes to. Always
+// "origin" in the GitHub Actions checkout shape.
+const DefaultRemote = "origin"
+
+// ErrCommitWouldNotCompile is the sentinel a VerifyCommit hook wraps
+// (via fmt.Errorf("%w: ...")) when the scope-only committed tree fails
+// to compile because build-required files were excluded as scope drift
+// (#728). CommitAndPush returns it BEFORE pushing, so the failure leaves
+// origin untouched — no broken branch, no PR. The runner classifies it
+// as a category-B failure (wrong-shaped output → re-scope/re-plan).
+var ErrCommitWouldNotCompile = errors.New("gitops: committed tree would not compile")
+
+// ErrCreatedOutOfScope is the general created-out-of-scope sentinel (#825,
+// extending #818). It is the analogue of ErrCommitWouldNotCompile /
+// ErrCommittedTestsFailed for the case where the agent CREATED net-new
+// (untracked) files outside the approved scope.files: StageScoped (#581) would
+// silently strip them from the scope-only commit while the in-scope edits that
+// REFERENCE them land, shipping a self-inconsistent, misleadingly-green partial
+// result. The gate is no longer fix-up-specific — it covers both the open-PR
+// implement push and the fix-up pass; ErrFixupCreatedOutOfScope is the fix-up
+// specialization that wraps this sentinel. The runner wraps the relevant value
+// (via fmt.Errorf("%w: ...")) from a VerifyCommit branch and returns it BEFORE
+// pushing, so origin is untouched. It is classified category-B (re-scope/re-plan).
+// Only CREATED (untracked) out-of-scope files trip this; modified-but-out-of-scope
+// drift stays flag-only (ADR-027).
+var ErrCreatedOutOfScope = errors.New("gitops: created out-of-scope files")
+
+// ErrFixupCreatedOutOfScope is the fix-up specialization of ErrCreatedOutOfScope
+// (#818). A fix-up pass cannot widen the stage's fixed scope.files, so a net-new
+// file the fix-up needed to create is out of scope by construction. It wraps
+// ErrCreatedOutOfScope, so it satisfies BOTH errors.Is(err, ErrFixupCreatedOutOfScope)
+// and errors.Is(err, ErrCreatedOutOfScope). The runner wraps this from the fix-up
+// VerifyCommit branch and returns it BEFORE pushing, so origin is untouched. It is
+// classified category-B (re-scope/re-plan); the backend's #788 fix-up recovery then
+// restores the run to its pre-fix-up review gate. Only CREATED (untracked)
+// out-of-scope files trip this; modified-but-out-of-scope drift stays flag-only
+// (ADR-027).
+var ErrFixupCreatedOutOfScope = fmt.Errorf("%w (fix-up)", ErrCreatedOutOfScope)
+
+// ErrCommitOutOfScope is the post-commit out-of-scope assertion sentinel
+// (#980): after the scope-only commit is created on the ScopeFiles path,
+// CommitAndPush diffs the new commit against its parent and asserts every
+// committed path matches the SAME declared-set matcher StageScoped staged
+// with. A violation means the staging invariant broke — a path the drift
+// report claims was excluded actually landed in the commit (run 4c2c6374's
+// 21MB pre-staged binary) — so it fails loud naming each violating path,
+// returned BEFORE the push (origin untouched, no broken branch, no PR).
+// The runner classifies it category-B (artifact broken → re-scope/re-plan),
+// symmetric with ErrCommitWouldNotCompile / ErrPushedTreeNotVerified. It is
+// the commit-side complement of #960's tree-equivalence invariant: #960
+// proves the pushed tree is the gate-verified tree, this proves the pushed
+// commit's content is the declared scope and nothing else.
+var ErrCommitOutOfScope = errors.New("gitops: commit contains out-of-scope paths")
+
+// ErrScopeFilesMissing is the pre-push scope-completeness (shortfall) sentinel
+// (#1151): the inverse of ErrCommitOutOfScope / ErrCreatedOutOfScope. After the
+// scope-only commit on the standalone open-PR push path, the runner asserts the
+// committed file set TOUCHES every CONCRETE declared scope.files path. When a
+// declared path was NOT touched, the agent dropped an edit the approved plan
+// required — the #1148 subset-PR class (run a4cfd41b: 8 declared scope files,
+// only 6 committed, dropping the two edits that fixed the bug; PR #1149 opened
+// anyway and burned a full review + a no-op fix-up). A VerifyCommit branch wraps
+// this (via fmt.Errorf("%w: ...")) and returns it BEFORE the push, so origin is
+// untouched (no broken branch, no PR). The runner classifies it category-B
+// (re-scope/re-plan). Trailing-slash directory-prefix scope entries are skipped
+// (a folded directory cannot require any specific touched path), so only
+// exact-match concrete declared paths are enforced. The v1 gate is STRICT: an
+// in-band self-exempt for a deliberately-no-op declared file is deferred to
+// #1153. The gate runs only on the standalone open-PR push — fix-ups (which
+// legitimately touch fewer files than the full scope) and decomposed children
+// (narrowed slice scope on a shared branch) are excluded.
+var ErrScopeFilesMissing = errors.New("gitops: commit did not touch every declared scope file")
+
+// ScopeFilesMissingError is the typed form of ErrScopeFilesMissing (#1231). It
+// carries the concrete declared scope.files paths the commit did NOT touch so
+// the runner's scope-completeness park can record them without recomputing the
+// shortfall. Unwrap returns the ErrScopeFilesMissing sentinel, so every
+// existing errors.Is(err, ErrScopeFilesMissing) classification — including the
+// runner's category-B mapping — keeps working unchanged.
+//
+// The runner returns it from the verifyCommit closure ONLY after every OTHER
+// committed-tree gate (created-out-of-scope, binding-assertion, compile/test,
+// verified-tree) has already passed, so when CommitAndPush sees it with
+// ParkOnScopeShortfall set it is provably the SOLE gate failure — the
+// missing-declared-scope-file-ONLY class (#1148/#1225). That class PARKS for an
+// operator exempt/fail decision rather than failing category-B: CommitAndPush
+// pushes the verified commit to the run branch anyway (so the held commit
+// survives the runner exit and a later exempt resolution can open the PR from
+// it, ADR-035) and surfaces ScopeShortfall instead of aborting. Any compound
+// failure (missing + another gate) never reaches this type because the other
+// gate returns its own non-parkable error first, keeping today's category-B.
+type ScopeFilesMissingError struct {
+	// Missing is the order-preserving list of concrete declared scope.files
+	// paths the committed tree did not touch (the unexempted shortfall).
+	Missing []string
+	// Message is the full human-readable gate message (the "%w: declared N,
+	// committed M" preamble). Error returns it verbatim so the runner's
+	// failure-report narrative is byte-identical to the pre-#1231 wrap.
+	Message string
+}
+
+func (e *ScopeFilesMissingError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return ErrScopeFilesMissing.Error()
+}
+
+// Unwrap returns the ErrScopeFilesMissing sentinel so
+// errors.Is(err, ErrScopeFilesMissing) holds for the typed error.
+func (*ScopeFilesMissingError) Unwrap() error { return ErrScopeFilesMissing }
+
+// ErrCommittedTestsFailed is the test-gate analogue of
+// ErrCommitWouldNotCompile (#800): the scope-only committed tree COMPILES
+// (go vet passes) but a touched package's tests fail because a build- or
+// test-required file was excluded as scope drift — e.g. a test fake/helper
+// the plan didn't declare, present only in the agent's working tree, so the
+// committed tree's tests are red while the working tree's are green
+// (#780/#776). Like the compile gate it is returned BEFORE pushing, so the
+// failure leaves origin untouched, and the runner classifies it as a
+// category-B failure (wrong-shaped output → re-scope/re-plan).
+var ErrCommittedTestsFailed = errors.New("gitops: committed tree tests failed")
+
+// ErrPushedTreeNotVerified is the verified-SHA-invariant sentinel (#960):
+// a VerifyCommit hook wraps it (via fmt.Errorf("%w: ...")) and returns it
+// BEFORE the push when the staged commit's tree is NOT the tree the
+// committed-tree verify gates (#651/#802) passed against and a single strict
+// re-verify of the real committed HEAD did not explicitly pass. The gates
+// verify a throwaway scope-only commit that is reset away; the real commit
+// CommitAndPush builds later can differ (e.g. FreshFetchBase fetched a moved
+// origin/<base> between gate and push), and without this check stage_state
+// = succeeded would vouch for a pushed head no gate ever saw (run 07bce059).
+// Returned before the push, so origin stays untouched; the runner classifies
+// it category-B (artifact broken → re-scope/re-plan), symmetric with
+// ErrCommitWouldNotCompile / ErrCommittedTestsFailed.
+var ErrPushedTreeNotVerified = errors.New("gitops: pushed tree was not verified by the committed-tree gates")
+
+// ErrBaseRebaseConflict is the sentinel returned when reapplying the agent's
+// stashed working-tree edits onto a freshly-fetched authoritative base fails
+// with a merge conflict — the agent edited lines the base advanced past, so the
+// `git stash pop` onto the clean fetched base conflicts (#866, ADR-035
+// follow-up). It is returned BEFORE any push (origin untouched), after the
+// conflicted pop is aborted with `git reset --hard` (working tree reset to the
+// clean fetched base; the stash entry is left in the stash list and recoverable
+// via `git stash list`). The runner classifies it category-B (re-base/re-plan).
+// Only a real pop CONFLICT trips this; an unrelated stash-pop failure keeps the
+// prior generic git-error wrap. Recovery is a clean abort, not auto-resolution —
+// auto-merging divergent edits would risk shipping an unreviewed (silent-bad)
+// tree, the exact class the fail-loud path avoids.
+var ErrBaseRebaseConflict = errors.New("gitops: stash pop conflicted reapplying agent edits onto fetched base")
+
+// conflictCaptureByteCap bounds each captured conflict-context blob
+// (ConflictHunks, StashPatch) on a BaseRebaseConflictError so a pathological
+// diff cannot bloat the returned error or the re-invoke prompt built from it
+// (#989).
+const conflictCaptureByteCap = 64 << 10
+
+// BaseRebaseConflictError is the typed form of ErrBaseRebaseConflict (#989):
+// it carries the conflict context popStash captures during the clean abort so
+// the runner can re-invoke the agent ONCE on the fresh base with both sides of
+// the conflict in hand, instead of immediately failing the stage category-B.
+// Unwrap returns the ErrBaseRebaseConflict sentinel, so every existing
+// errors.Is classification keeps working unchanged. All context fields are
+// BEST-EFFORT: a failed capture command degrades the field to empty without
+// blocking or reordering the #866/#893 clean-abort sequence.
+type BaseRebaseConflictError struct {
+	// ConflictPaths are the repo-relative paths the conflicted pop left with
+	// unmerged index entries (parsed from `git ls-files --unmerged`).
+	ConflictPaths []string
+
+	// ConflictHunks is the `git diff` of the half-applied conflicted pop —
+	// the combined-diff representation carrying the conflict markers —
+	// captured BETWEEN the unmerged probe and the `reset --hard` abort (the
+	// only window the markers exist). Truncated to conflictCaptureByteCap.
+	ConflictHunks string
+
+	// StashPatch is the agent's stashed patch (`git stash show -p`), captured
+	// AFTER the reset — a pop conflict preserves the stash entry. Truncated
+	// to conflictCaptureByteCap.
+	StashPatch string
+
+	// popErr is the original `git stash pop` failure, preserved for the
+	// error message.
+	popErr error
+}
+
+func (e *BaseRebaseConflictError) Error() string {
+	msg := ErrBaseRebaseConflict.Error() +
+		": working tree reset to fetched base, stashed edits preserved (git stash list) — re-base the run or replan"
+	if len(e.ConflictPaths) > 0 {
+		msg += " (conflicted paths: " + strings.Join(e.ConflictPaths, ", ") + ")"
+	}
+	if e.popErr != nil {
+		msg += ": " + e.popErr.Error()
+	}
+	return msg
+}
+
+// Unwrap returns the ErrBaseRebaseConflict sentinel so
+// errors.Is(err, ErrBaseRebaseConflict) holds for the typed error.
+func (*BaseRebaseConflictError) Unwrap() error { return ErrBaseRebaseConflict }
+
+// DefaultAuthorName + DefaultAuthorEmail are the dev/CLI fallback bot
+// identity used ONLY when the caller doesn't override — i.e. runs with no
+// resolvable GitHub App (local-runner, CLI, dev). For App-backed runs the
+// backend now resolves the App's own bot identity dynamically (App slug +
+// bot user-id) and threads it through CommitAndPushArgs.AuthorName/Email,
+// so attributed commits show `<slug>[bot]` rather than this constant (#722).
+// Matches the pattern Actions uses for github-actions[bot] but with a
+// Fishhawk slug so audit consumers can distinguish.
+const (
+	DefaultAuthorName  = "fishhawk-runner[bot]"
+	DefaultAuthorEmail = "fishhawk-runner@users.noreply.github.com"
+)
+
+// Pusher executes git commands against a working tree. Cmd is
+// overridable for tests so the helper can drive a fake git binary
+// without standing up a real working copy.
+type Pusher struct {
+	// Binary is the git executable. Empty defaults to "git".
+	Binary string
+
+	// Cmd builds the *exec.Cmd. nil defaults to exec.CommandContext.
+	Cmd func(ctx context.Context, name string, args ...string) *exec.Cmd
+}
+
+// CommitAndPushArgs collects everything CommitAndPush needs.
+type CommitAndPushArgs struct {
+	// RepoDir is the git working directory the agent edited.
+	RepoDir string
+
+	// Branch is the branch name to create. Caller is responsible
+	// for namespacing (e.g. "fishhawk/run-<id>/stage-<id>").
+	Branch string
+
+	// CommitMessage is used verbatim. Multi-line messages are
+	// supported via embedded newlines.
+	CommitMessage string
+
+	// AuthorName / AuthorEmail override the default bot identity.
+	// Empty values fall back to DefaultAuthorName / DefaultAuthorEmail.
+	AuthorName  string
+	AuthorEmail string
+
+	// Remote is the git remote name. Empty defaults to DefaultRemote.
+	Remote string
+
+	// RemoteURL is the URL `git push` targets. Required.
+	// Authentication is the caller's job — actions/checkout's
+	// extraheader handles HTTPS auth in the canonical Actions
+	// flow; for local-dev / bare-repo tests, file-path remotes
+	// don't need auth at all.
+	RemoteURL string
+
+	// PushToken, when non-empty, authenticates the remote-touching git
+	// commands (the fetch paths, observeRemoteHead's ls-remote, and the
+	// push) for an http/https RemoteURL. It is applied per-invocation as a
+	// process-scoped `http.<host>.extraheader` via authConfigEnv's
+	// GIT_CONFIG_* environment entries — NEVER written to any config file,
+	// so nothing needs cleanup on any exit path (the #1933 fix). Use it to
+	// supply a freshly-minted token: App installation tokens have a ~1-hour
+	// TTL and a long agent run can outlive the token minted at workflow start.
+	//
+	// Empty value (the default) means "use ambient auth" — caller trusts
+	// whatever extraheader the environment (e.g. actions/checkout) set up.
+	PushToken string
+
+	// ForceWithLease, when true, adds --force-with-lease to the push
+	// so concurrent pushes to the shared branch are rejected rather
+	// than silently overwritten. Used for decomposed-child runs.
+	ForceWithLease bool
+
+	// RebaseFromRemote, when true, fetches the remote branch and
+	// rebases the local work on top instead of creating a new branch
+	// with checkout -b. Used for subsequent decomposed-child runs
+	// where the shared branch already exists on the remote.
+	// Uncommitted agent edits are stashed before the fetch+rebase
+	// and restored afterwards.
+	RebaseFromRemote bool
+
+	// FreshFetchBase, when non-empty AND RebaseFromRemote is false,
+	// names the authoritative base branch (e.g. "main") the new run
+	// branch must be cut from via a fresh fetch of origin/<base>
+	// instead of the ambient local HEAD. It is the standalone
+	// single-writer analogue of the decomposed-child RebaseFromRemote
+	// fetch path: it reuses the same stash -> fetch -> checkout -B
+	// FETCH_HEAD -> stash pop machinery so the agent's uncommitted
+	// edits survive while only the base changes. It exists to prevent
+	// a foreign commit another writer made in the same shared local
+	// checkout (the #797 shape) from riding in as the run branch base.
+	// On the FreshFetchBase path the recorded BaseSHA is re-captured
+	// from the freshly-fetched tip, so the value the backend records as
+	// the run's fork point (artifact base_sha) is the trustworthy
+	// authoritative ref. This brings the local runner to the base
+	// isolation GitHub Actions' actions/checkout already provides.
+	// Empty (the default) keeps the unchanged `checkout -b` path, so
+	// the decomposed-child and fix-up callers are unaffected (ADR-035,
+	// #861).
+	FreshFetchBase string
+
+	// UpdateTrackingRef, when true, sets the local remote-tracking ref
+	// refs/remotes/<remote>/<branch> to the pushed HEAD after a
+	// successful push, so subsequent same-clone reads (decomposition
+	// fan-out routing + policy base ref) observe the branch as present.
+	// A URL push (git push <url> HEAD:<branch>) never creates or updates
+	// that tracking ref on its own, so without this the next child in a
+	// local fan-out mis-routes to the first-child `checkout -b` path
+	// (#770). The remote branch tip equals the pushed HEAD, so the ref is
+	// set deterministically with `git update-ref` (no fetch, no auth).
+	UpdateTrackingRef bool
+
+	// ScopeFiles is the approved plan's declared paths (#581). When
+	// non-empty, CommitAndPush stages exactly these paths instead of
+	// `git add -A`, and reports any dirty-but-undeclared paths via
+	// CommitAndPushResult.ScopeDrift. When empty, staging falls back
+	// to `git add -A` (preserves the plan_missing_for_implement
+	// behavior). Paths are repo-relative, matching scope.files entries.
+	ScopeFiles []string
+
+	// ParkOnScopeShortfall, when true, changes the disposition of a
+	// missing-declared-scope-file-ONLY gate failure (#1231): when VerifyCommit
+	// returns a *ScopeFilesMissingError — which the runner emits ONLY after
+	// every other committed-tree gate has passed, so it is the SOLE failure —
+	// CommitAndPush PUSHES the verified commit to the run branch anyway and
+	// reports the shortfall via CommitAndPushResult.ScopeShortfall instead of
+	// aborting the push. The held commit must survive the runner exit so a
+	// later operator exempt resolution can open the PR from that exact head
+	// (ADR-035: the same run writing its own branch, no re-commit). Any OTHER
+	// VerifyCommit error (including a plain ErrScopeFilesMissing wrap that is
+	// not the typed *ScopeFilesMissingError) still aborts the push BEFORE origin
+	// is touched, unchanged. Set only on the standalone open-PR implement push;
+	// false everywhere else keeps the strict #1151 category-B gate byte-identical.
+	ParkOnScopeShortfall bool
+
+	// VerifyCommit, when non-nil, is invoked AFTER the scope-only commit
+	// is created and BEFORE the push, with the new HEAD SHA and the scope
+	// drift (dirty-but-undeclared paths excluded from the commit). A
+	// non-nil error aborts the push and is returned to the caller verbatim
+	// — because no push has happened yet, a gate failure leaves origin
+	// untouched (no broken branch, no PR). This is the compile-gate hook
+	// for #728: the runner supplies a callback that compiles the committed
+	// tree in an isolated worktree and returns ErrCommitWouldNotCompile
+	// when build-required drift was dropped. Keeping the build logic in a
+	// caller-supplied callback keeps gitops toolchain-agnostic. Never
+	// invoked on the NoChanges short-circuit paths.
+	VerifyCommit func(ctx context.Context, headSHA string, drift []string) error
+}
+
+// CommitAndPushResult captures the SHAs the runner needs to populate
+// the pull-request artifact.
+type CommitAndPushResult struct {
+	// HeadSHA is the new branch tip after commit. Empty when
+	// NoChanges is true.
+	HeadSHA string
+
+	// TreeSHA is the tree object hash of the pushed commit
+	// (`git rev-parse HEAD^{tree}`), the content-addressed identity of
+	// the exact snapshot that left the runner. Callers stamp it into
+	// push/PR audit events so the trail proves the gates' verified tree
+	// equals the pushed tree (#960). Empty when NoChanges is true.
+	TreeSHA string
+
+	// BaseSHA is the commit the branch was created from (i.e. HEAD
+	// of the source branch immediately before our commit).
+	BaseSHA string
+
+	// NoChanges is true when the working tree had nothing staged.
+	// The caller handles this as a workflow signal — typically a
+	// policy_event in the trace and an early return — rather than
+	// a hard failure. Branch is NOT created in this case.
+	NoChanges bool
+
+	// ScopeDrift lists dirty paths the working tree carried that were
+	// NOT in the approved plan's scope.files (#581). These are
+	// excluded from the commit — never staged — and surfaced for the
+	// caller to flag (non-blocking, matching the spec's flag-only
+	// scope-drift treatment, ADR-027). Always empty when ScopeFiles
+	// was empty (the `git add -A` fallback path).
+	ScopeDrift []string
+
+	// ScopeShortfall lists the concrete declared scope.files paths the pushed
+	// commit did NOT touch (#1231). Non-empty ONLY when ParkOnScopeShortfall was
+	// set AND the missing-declared-scope-file gate was the sole committed-tree
+	// failure: the verified commit WAS pushed to the run branch (HeadSHA/TreeSHA
+	// are populated) but NO PR is implied — the caller reports a
+	// scope-completeness park carrying these paths instead of opening a PR.
+	// Always empty otherwise, so the existing success path is byte-identical.
+	ScopeShortfall []string
+}
+
+// CommitAndPush configures a bot author, creates Branch, stages
+// every change in RepoDir, commits with CommitMessage, and pushes
+// to RemoteURL. Push authentication is the caller's responsibility
+// (typically via actions/checkout's pre-set extraheader). Returns
+// NoChanges=true with no other side effects when the working tree
+// is clean.
+func (p *Pusher) CommitAndPush(ctx context.Context, args CommitAndPushArgs) (*CommitAndPushResult, error) {
+	if args.RepoDir == "" {
+		return nil, errors.New("gitops: RepoDir required")
+	}
+	if args.Branch == "" {
+		return nil, errors.New("gitops: Branch required")
+	}
+	if args.RemoteURL == "" {
+		return nil, errors.New("gitops: RemoteURL required")
+	}
+
+	authorName := orDefault(args.AuthorName, DefaultAuthorName)
+	authorEmail := orDefault(args.AuthorEmail, DefaultAuthorEmail)
+	remote := orDefault(args.Remote, DefaultRemote)
+
+	// Process-scoped auth for the remote-touching git commands (#1933): build
+	// the GIT_CONFIG_* extraheader entries once and pass them ONLY to the
+	// fetch / ls-remote / push invocations below. Nothing is written to any
+	// config file, so there is no cleanup on any exit path. Nil (ambient auth)
+	// when PushToken is empty or RemoteURL is not http/https.
+	authEnv, err := authConfigEnv(args.RemoteURL, args.PushToken)
+	if err != nil {
+		return nil, err
+	}
+
+	// Capture the base SHA before doing anything so the eventual
+	// PR knows where the branch diverged.
+	baseSHA, err := p.runOut(ctx, args.RepoDir, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("gitops: rev-parse HEAD: %w", err)
+	}
+	baseSHA = strings.TrimSpace(baseSHA)
+
+	// Cheap "is the working tree dirty?" probe. `status --porcelain`
+	// is empty when clean.
+	status, err := p.runOut(ctx, args.RepoDir, "status", "--porcelain")
+	if err != nil {
+		return nil, fmt.Errorf("gitops: status: %w", err)
+	}
+	if strings.TrimSpace(status) == "" {
+		return &CommitAndPushResult{NoChanges: true, BaseSHA: baseSHA}, nil
+	}
+
+	// Configure author + email LOCALLY (`config --local`) so we
+	// don't pollute any global gitconfig the customer's runner may
+	// have. Local config dies with the working tree.
+	if err := p.run(ctx, args.RepoDir, "config", "user.name", authorName); err != nil {
+		return nil, fmt.Errorf("gitops: config user.name: %w", err)
+	}
+	if err := p.run(ctx, args.RepoDir, "config", "user.email", authorEmail); err != nil {
+		return nil, fmt.Errorf("gitops: config user.email: %w", err)
+	}
+
+	if args.RebaseFromRemote {
+		// Shared-branch path for subsequent decomposed children: the remote
+		// branch already exists. Stash uncommitted agent edits, fetch the
+		// remote tip over the run's own credential, reset the local branch
+		// to it, restore the edits, then fall through to add+commit+push.
+		//
+		// The fetch targets args.RemoteURL (the authenticated HTTPS URL),
+		// not the named remote — in the operator's checkout the named
+		// `origin` is typically an SSH URL whose auth depends on the
+		// operator's SSH agent, which may be unavailable (#772). authEnv
+		// carries the run's installation token to the fetch as process-scoped
+		// git config (#1933), authenticating it without writing to any config
+		// file.
+		if err := p.run(ctx, args.RepoDir, "stash", "--include-untracked"); err != nil {
+			return nil, fmt.Errorf("gitops: stash: %w", err)
+		}
+		// Fetch the remote branch tip into FETCH_HEAD. A URL fetch does not
+		// create or update any refs/remotes/<name>/<branch> tracking ref, so
+		// the subsequent checkout references FETCH_HEAD explicitly.
+		if err := p.runEnv(ctx, args.RepoDir, authEnv, "fetch", args.RemoteURL, args.Branch); err != nil {
+			return nil, fmt.Errorf("gitops: fetch %s: %w", args.Branch, err)
+		}
+		// Create/reset the local branch to the fetched remote tip. The agent's
+		// edits are stashed (uncommitted), so there are no local commits to
+		// rebase — this is equivalent to the prior fetch+checkout+pull --rebase
+		// with the branch fast-forwarded to the remote tip.
+		if err := p.run(ctx, args.RepoDir, "checkout", "-B", args.Branch, "FETCH_HEAD"); err != nil {
+			return nil, fmt.Errorf("gitops: checkout %s: %w", args.Branch, err)
+		}
+		if err := p.popStash(ctx, args.RepoDir); err != nil {
+			return nil, err
+		}
+	} else if args.FreshFetchBase != "" {
+		// Standalone single-writer path (#861, ADR-035 prevention): cut the
+		// run branch from a freshly-fetched authoritative base instead of the
+		// ambient local HEAD, so a foreign commit another writer made in the
+		// same shared checkout (the #797 shape) cannot become the branch base.
+		// Mirrors the RebaseFromRemote machinery above: authenticate the fetch
+		// over RemoteURL (sidestepping a broken ambient origin, #772), stash
+		// the agent's uncommitted scope edits, fetch the base tip into
+		// FETCH_HEAD, cut the branch from that fetched tip, then reapply the
+		// edits onto the clean base. A stash-pop conflict (agent edited lines
+		// the base advanced past) is detected specifically by popStash and
+		// surfaces as ErrBaseRebaseConflict (category-B) after a clean
+		// reset --hard abort, with no push and never a silent bad tree.
+		if err := p.run(ctx, args.RepoDir, "stash", "--include-untracked"); err != nil {
+			return nil, fmt.Errorf("gitops: stash: %w", err)
+		}
+		// Base-freshness positioning (ADR-043 rev 2, #1294): this fetch sits as
+		// LATE in CommitAndPush as the reapply-before-commit invariant allows.
+		// The fetch -> checkout -B FETCH_HEAD -> popStash sequence MUST complete
+		// before the staging/commit below: the checkout resets the working tree
+		// to the fetched base and popStash reapplies the agent's edits onto it,
+		// so the fetch cannot be deferred past the commit without committing
+		// against the stale ambient base. The residual staleness window is
+		// therefore the (intentionally small) interval between this fetch and
+		// the commit/VerifyCommit gates — there is no later, no-cost point to
+		// fetch from, so this is the freshest base a provider-agnostic fix can
+		// guarantee. A base that advances AFTER the push (the post-push
+		// semantic-staleness race) is out of reach here by construction and is
+		// documented as an ACCEPTED known limitation in docs/ARCHITECTURE.md.
+		//
+		// Fetch the authoritative base branch tip into FETCH_HEAD. A URL fetch
+		// does not create a refs/remotes tracking ref, so the checkout
+		// references FETCH_HEAD explicitly. authEnv carries the run token to
+		// the fetch as process-scoped git config (#1933, #772).
+		if err := p.runEnv(ctx, args.RepoDir, authEnv, "fetch", args.RemoteURL, args.FreshFetchBase); err != nil {
+			return nil, fmt.Errorf("gitops: fetch %s: %w", args.FreshFetchBase, err)
+		}
+		if err := p.run(ctx, args.RepoDir, "checkout", "-B", args.Branch, "FETCH_HEAD"); err != nil {
+			return nil, fmt.Errorf("gitops: checkout %s: %w", args.Branch, err)
+		}
+		if err := p.popStash(ctx, args.RepoDir); err != nil {
+			return nil, err
+		}
+		// Re-capture baseSHA from the freshly-fetched tip (now HEAD) so the
+		// recorded fork point reflects the trustworthy authoritative ref rather
+		// than the stale ambient HEAD captured before the fetch. Scoped to this
+		// path only — the RebaseFromRemote and plain checkout -b paths keep
+		// their BaseSHA semantics unchanged.
+		fetchedBase, err := p.runOut(ctx, args.RepoDir, "rev-parse", "HEAD")
+		if err != nil {
+			return nil, fmt.Errorf("gitops: rev-parse fetched base: %w", err)
+		}
+		baseSHA = strings.TrimSpace(fetchedBase)
+	} else {
+		if err := p.run(ctx, args.RepoDir, "checkout", "-b", args.Branch); err != nil {
+			return nil, fmt.Errorf("gitops: checkout -b %s: %w", args.Branch, err)
+		}
+	}
+	// Scope-bounded staging (#581): when the approved plan declared a
+	// scope.files set, stage exactly those paths and exclude any
+	// dirty-but-undeclared files (recorded as drift). Otherwise fall
+	// back to `git add -A` — the plan_missing_for_implement path where
+	// we have no scope to bound against.
+	var scopeDrift []string
+	if len(args.ScopeFiles) > 0 {
+		drift, err := p.StageScoped(ctx, args.RepoDir, args.ScopeFiles)
+		if err != nil {
+			return nil, err
+		}
+		scopeDrift = drift
+		// All dirty files were out of scope → nothing staged. Treat as
+		// NoChanges rather than letting `git commit` fail with "nothing
+		// to commit"; the caller logs the empty-changes signal (and the
+		// drift) instead of a hard error.
+		staged, err := p.runOut(ctx, args.RepoDir, "diff", "--cached", "--name-only")
+		if err != nil {
+			return nil, fmt.Errorf("gitops: diff --cached: %w", err)
+		}
+		if strings.TrimSpace(staged) == "" {
+			return &CommitAndPushResult{NoChanges: true, BaseSHA: baseSHA, ScopeDrift: scopeDrift}, nil
+		}
+	} else if err := p.run(ctx, args.RepoDir, "add", "-A"); err != nil {
+		return nil, fmt.Errorf("gitops: add: %w", err)
+	}
+	if err := p.run(ctx, args.RepoDir, "commit", "--signoff", "-m", args.CommitMessage); err != nil {
+		return nil, fmt.Errorf("gitops: commit: %w", err)
+	}
+
+	headSHA, err := p.runOut(ctx, args.RepoDir, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("gitops: rev-parse new HEAD: %w", err)
+	}
+	headSHA = strings.TrimSpace(headSHA)
+
+	// Resolve the commit's tree object hash (#960) so the caller can
+	// stamp the pushed snapshot's content identity into the audit chain.
+	treeSHA, err := p.runOut(ctx, args.RepoDir, "rev-parse", "HEAD^{tree}")
+	if err != nil {
+		return nil, fmt.Errorf("gitops: rev-parse new HEAD tree: %w", err)
+	}
+	treeSHA = strings.TrimSpace(treeSHA)
+
+	// Post-commit out-of-scope assertion (#980), ScopeFiles path only (the
+	// add -A fallback has no scope to bound against). StageScoped's mixed
+	// reset makes a violation structurally impossible, so this is the
+	// fail-loud backstop proving the drift report and the commit's actual
+	// content agree — returned BEFORE the push and before the (more
+	// expensive) VerifyCommit gates, so origin stays untouched.
+	if len(args.ScopeFiles) > 0 {
+		if err := p.assertCommitInScope(ctx, args.RepoDir, headSHA, args.ScopeFiles); err != nil {
+			return nil, err
+		}
+	}
+
+	// Compile-gate hook (#728): verify the scope-only committed tree
+	// before any push. Runs after the commit exists (so headSHA is real
+	// and checkoutable in an isolated worktree) but before the push, so a
+	// gate failure leaves origin untouched. scopeDrift names the files the
+	// commit excluded — the candidate build-required set the callback
+	// reports in its error.
+	var scopeShortfall []string
+	if args.VerifyCommit != nil {
+		if err := args.VerifyCommit(ctx, headSHA, scopeDrift); err != nil {
+			// Scope-completeness park (#1231): a *ScopeFilesMissingError is the
+			// runner's signal that the missing-declared-scope-file gate was the
+			// SOLE committed-tree failure (the closure runs every other gate
+			// first). When the caller opted into ParkOnScopeShortfall, DON'T
+			// abort — fall through to the push so the verified commit lands on
+			// the run branch, and surface the missing paths so the caller reports
+			// a scope-completeness park rather than opening a PR. Any other error
+			// (including a plain ErrScopeFilesMissing wrap that is NOT the typed
+			// value) still aborts before origin is touched.
+			var smErr *ScopeFilesMissingError
+			if args.ParkOnScopeShortfall && errors.As(err, &smErr) {
+				scopeShortfall = smErr.Missing
+			} else {
+				return nil, err
+			}
+		}
+	}
+
+	// authEnv (computed once above) carries the freshly-minted run token to
+	// the push as process-scoped git config. This is the long-running-stage
+	// path: the workflow's initial actions/checkout set an extraheader with
+	// the auth pre-step's token, but App installation tokens are ~1-hour TTL —
+	// agents that take >55min outlive the original. The runner pre-fetches a
+	// fresh token and hands it here so the push always authenticates with a
+	// non-expired credential, without persisting it to any config file (#1933).
+	pushArgs := []string{"push", args.RemoteURL, fmt.Sprintf("HEAD:%s", args.Branch)}
+	if args.ForceWithLease {
+		// A *bare* --force-with-lease compares the push against the local
+		// remote-tracking ref, but git cannot associate that ref with a URL
+		// push (we push to RemoteURL, not the remote name), so a bare lease
+		// on a shared-branch URL push always rejects with `(stale info)`
+		// regardless of the ref's value (#767). So we always bind the lease to
+		// an EXPLICIT expected-value (--force-with-lease=<branch>:<sha>), which
+		// git honors on a URL push because it needs no tracking information.
+		var lease string
+		trackingRef := fmt.Sprintf("refs/remotes/%s/%s", remote, args.Branch)
+		if track, err := p.runOut(ctx, args.RepoDir, "rev-parse", "--verify", "--quiet", trackingRef); err == nil && strings.TrimSpace(track) != "" {
+			// Tracking ref present — a subsequent decomposed child, kept current
+			// by this function's post-push update-ref. Lease against its value.
+			lease = fmt.Sprintf("--force-with-lease=%s:%s", args.Branch, strings.TrimSpace(track))
+		} else {
+			// No tracking ref (the FreshFetchBase worktree case, e.g. a
+			// standalone sole-writer run-owned branch after a partial prior
+			// ship, #1872): a bare lease would reject on a URL push, so observe
+			// the remote head DIRECTLY via ls-remote and bind the lease to it.
+			// A stale self-owned ref is overwritten exactly as observed, while a
+			// ref that MOVED after observation still fails the lease.
+			observed, lsErr := p.observeRemoteHead(ctx, args.RepoDir, args.RemoteURL, args.Branch, authEnv)
+			if lsErr != nil {
+				return nil, fmt.Errorf("gitops: observe remote head for lease: %w", lsErr)
+			}
+			if observed != "" {
+				lease = fmt.Sprintf("--force-with-lease=%s:%s", args.Branch, observed)
+			}
+			// observed == "" → the ref does not exist yet; push plain. Creating a
+			// new ref cannot be non-fast-forward, and git rejects a lease for a
+			// ref it cannot verify — so no lease flag is added.
+		}
+		if lease != "" {
+			pushArgs = append(pushArgs, lease)
+		}
+	}
+	if err := p.runEnv(ctx, args.RepoDir, authEnv, pushArgs...); err != nil {
+		return nil, fmt.Errorf("gitops: push %s: %w", remote, err)
+	}
+
+	// Materialize the local remote-tracking ref to the just-pushed HEAD
+	// (#770). A URL push doesn't update refs/remotes/<remote>/<branch>, so
+	// without this the next decomposed child reading that ref sees the
+	// shared branch as absent and mis-routes. The remote branch tip equals
+	// headSHA because we just pushed local HEAD to it, so this is exact
+	// with no fetch and no remote auth.
+	if args.UpdateTrackingRef {
+		trackingRef := fmt.Sprintf("refs/remotes/%s/%s", remote, args.Branch)
+		if err := p.run(ctx, args.RepoDir, "update-ref", trackingRef, headSHA); err != nil {
+			return nil, fmt.Errorf("gitops: update tracking ref %s: %w", trackingRef, err)
+		}
+	}
+
+	return &CommitAndPushResult{
+		HeadSHA:        headSHA,
+		TreeSHA:        treeSHA,
+		BaseSHA:        baseSHA,
+		ScopeDrift:     scopeDrift,
+		ScopeShortfall: scopeShortfall,
+	}, nil
+}
+
+// StageScoped stages exactly the declared scope paths and returns the
+// set of dirty-but-undeclared paths (scope drift). It first runs a mixed
+// `git reset -q` (whole-tree, index → HEAD, working tree untouched) so the
+// index is the single source of truth (#980), then reads `git status
+// --porcelain -uall` to enumerate every dirty path, stages the ones that
+// match a declared path via a single `git add -A -- <paths>` (per-path
+// -A covers create, modify, AND delete), and returns the remainder as
+// drift. Drift paths are never staged; declared paths that are clean
+// are a no-op. Staging only the paths git already reports dirty means
+// `git add` never errors on a pathspec that matches nothing.
+//
+// Index-authority postcondition: on return the index equals HEAD plus
+// exactly the declared dirty paths. Without the reset, a file the agent
+// pre-staged with its own `git add` was never unstaged — `git commit`
+// commits the index, so the pre-staged out-of-scope file landed in the
+// commit while the drift report claimed it was excluded (#980, run
+// 4c2c6374's 21MB binary). The reset also makes a pre-staged net-new file
+// untracked again, restoring the #818 created-out-of-scope gate's reach:
+// `git ls-files --others` (UntrackedPaths) excludes index-resident files,
+// so a staged net-new file was invisible to the gate.
+//
+// -uall (--untracked-files=all) enumerates untracked files inside a
+// brand-new directory individually rather than collapsing them to a
+// single directory entry (e.g. `?? backend/internal/budget/`), which
+// matches no file-level scope.files entry and would be misclassified as
+// drift, leaving the declared file unstaged (#691).
+func (p *Pusher) StageScoped(ctx context.Context, repoDir string, scopeFiles []string) (drift []string, err error) {
+	if err := p.run(ctx, repoDir, "reset", "-q"); err != nil {
+		return nil, fmt.Errorf("gitops: reset index: %w", err)
+	}
+	status, err := p.runOut(ctx, repoDir, "status", "--porcelain", "-uall")
+	if err != nil {
+		return nil, fmt.Errorf("gitops: status: %w", err)
+	}
+	matcher := newScopeMatcher(scopeFiles)
+	var toStage []string
+	for _, line := range strings.Split(status, "\n") {
+		path := porcelainPath(line)
+		if path == "" {
+			continue
+		}
+		if matcher.matches(path) {
+			toStage = append(toStage, path)
+		} else {
+			drift = append(drift, path)
+		}
+	}
+	if len(toStage) > 0 {
+		addArgs := append([]string{"add", "-A", "--"}, toStage...)
+		if err := p.run(ctx, repoDir, addArgs...); err != nil {
+			return nil, fmt.Errorf("gitops: add scoped: %w", err)
+		}
+	}
+	return drift, nil
+}
+
+// popStash reapplies the stashed agent edits onto the freshly-checked-out base
+// via `git stash pop`. On success it returns nil. On a non-zero pop it probes
+// for a real merge conflict with `git ls-files --unmerged` (a pop CONFLICT
+// leaves unmerged index entries at stages 1/2/3; a non-conflict failure does
+// not). When conflicted it aborts the half-applied pop with `git reset --hard`
+// — restoring the working tree to the clean fetched base (HEAD) without touching
+// the stash stack, so the stashed edits stay recoverable via `git stash list`
+// (a pop conflict does not drop the stash) — and returns a typed
+// *BaseRebaseConflictError carrying the best-effort-captured conflict context
+// (paths, conflict-marker hunks, stash patch) that unwraps to
+// ErrBaseRebaseConflict (#989).
+// A non-conflict pop failure returns the original wrapped git error unchanged,
+// preserving today's generic fail-loud behavior for that case.
+//
+// If conflict detection ITSELF fails (the `git ls-files --unmerged` probe errors
+// — corrupt git state, permission error), popStash still attempts a best-effort
+// `git reset --hard` before returning so the clean-abort guarantee holds even
+// when the conflict cannot be confirmed: a partially-applied conflicted pop must
+// not be left in the working tree (#893). The reset's own failure is tolerated
+// and annotated rather than masking the primary pop failure; the branch returns a
+// non-nil fail-loud error in every sub-case (no push), and is NOT
+// ErrBaseRebaseConflict because the conflict was never confirmed.
+func (p *Pusher) popStash(ctx context.Context, repoDir string) error {
+	popErr := p.run(ctx, repoDir, "stash", "pop")
+	if popErr == nil {
+		return nil
+	}
+	unmerged, lsErr := p.runOut(ctx, repoDir, "ls-files", "--unmerged")
+	if lsErr != nil {
+		// Conflict detection itself failed (corrupt git state, permission
+		// error). The pop may have partially applied, so attempt a best-effort
+		// `git reset --hard` to honour the clean-abort invariant even though the
+		// conflict could not be confirmed (#893). Tolerate and annotate the
+		// reset's own failure rather than masking the primary pop failure: a
+		// failed reset leaves the tree for manual recovery but is surfaced
+		// explicitly. The branch returns a non-nil fail-loud error in every
+		// case — no push — and is NOT ErrBaseRebaseConflict (conflict unconfirmed).
+		if resetErr := p.run(ctx, repoDir, "reset", "--hard"); resetErr != nil {
+			return fmt.Errorf("gitops: stash pop (conflict detection via ls-files failed: %v; best-effort reset --hard also failed: %v): %w", lsErr, resetErr, popErr)
+		}
+		return fmt.Errorf("gitops: stash pop (conflict detection via ls-files failed: %v; working tree reset to fetched base): %w", lsErr, popErr)
+	}
+	if strings.TrimSpace(unmerged) == "" {
+		// Not a merge conflict — some other stash-pop failure. Preserve the
+		// prior generic behavior.
+		return fmt.Errorf("gitops: stash pop: %w", popErr)
+	}
+	// Real pop conflict: abort the half-applied pop so the working tree returns
+	// to the clean fetched base; the stash entry is left intact and recoverable.
+	//
+	// Capture the conflict context BEST-EFFORT for the runner's bounded
+	// re-invoke (#989), never blocking or reordering the clean-abort sequence
+	// (#866/#893 invariants): the conflicted paths come from the unmerged
+	// listing already in hand; the conflict-marker hunks only exist between
+	// this probe and the `reset --hard` abort, so `git diff` is read here; the
+	// stash patch is read after the reset (a pop conflict preserves the stash
+	// entry). Any capture command failing degrades its field to empty — the
+	// abort still runs and the returned error still unwraps to
+	// ErrBaseRebaseConflict.
+	conflictPaths := unmergedConflictPaths(unmerged)
+	var conflictHunks string
+	if d, derr := p.runOut(ctx, repoDir, "diff"); derr == nil {
+		conflictHunks = truncateCapture(d)
+	}
+	if err := p.run(ctx, repoDir, "reset", "--hard"); err != nil {
+		return fmt.Errorf("gitops: reset --hard after conflicted stash pop: %w", err)
+	}
+	var stashPatch string
+	if sp, serr := p.runOut(ctx, repoDir, "stash", "show", "-p", "stash@{0}"); serr == nil {
+		stashPatch = truncateCapture(sp)
+	}
+	return &BaseRebaseConflictError{
+		ConflictPaths: conflictPaths,
+		ConflictHunks: conflictHunks,
+		StashPatch:    stashPatch,
+		popErr:        popErr,
+	}
+}
+
+// unmergedConflictPaths parses `git ls-files --unmerged` output (lines of
+// `<mode> <sha> <stage>\t<path>`, up to three stage entries per conflicted
+// path) into a deduplicated, order-preserving path list.
+func unmergedConflictPaths(unmerged string) []string {
+	seen := make(map[string]bool)
+	var paths []string
+	for _, line := range strings.Split(unmerged, "\n") {
+		_, path, ok := strings.Cut(line, "\t")
+		if !ok || path == "" || seen[path] {
+			continue
+		}
+		seen[path] = true
+		paths = append(paths, path)
+	}
+	return paths
+}
+
+// truncateCapture bounds a captured conflict-context blob to
+// conflictCaptureByteCap, annotating the cut so a truncated capture is
+// distinguishable from a complete one.
+func truncateCapture(s string) string {
+	if len(s) <= conflictCaptureByteCap {
+		return s
+	}
+	return s[:conflictCaptureByteCap] + "\n… [truncated]"
+}
+
+// scopeMatcher is the single source of truth for "does this repo-relative
+// path match the declared scope.files set" (#980). StageScoped partitions
+// dirty paths with it, and assertCommitInScope re-checks the committed
+// paths against it, so staging and the post-commit assertion can never
+// disagree on what "in scope" means. Declared entries split into exact-match
+// paths and trailing-slash directory prefixes: a trailing-slash entry (#824)
+// is a folded directory — every created file beneath it matches — while a
+// plain entry stays exact-match, so a regular file never prefix-matches a
+// sibling (foo/bar.go must never match foo/bar.go.bak).
+type scopeMatcher struct {
+	declared    map[string]bool
+	dirPrefixes []string
+}
+
+func newScopeMatcher(scopeFiles []string) scopeMatcher {
+	m := scopeMatcher{declared: make(map[string]bool, len(scopeFiles))}
+	for _, f := range scopeFiles {
+		if strings.HasSuffix(f, "/") {
+			m.dirPrefixes = append(m.dirPrefixes, f)
+			continue
+		}
+		m.declared[f] = true
+	}
+	return m
+}
+
+func (m scopeMatcher) matches(path string) bool {
+	return m.declared[path] || hasDirPrefix(path, m.dirPrefixes)
+}
+
+// assertCommitInScope enforces the post-commit out-of-scope assertion
+// (#980): every path the commit changed relative to its parent must match
+// the declared scope set. It runs `git diff-tree -r -z --no-commit-id
+// --name-only <sha>` — the commit produced by the staging path is always
+// parented (CommitAndPush captures a pre-existing HEAD as BaseSHA before
+// committing), so diff-tree lists its changes against that parent; -z
+// yields NUL-separated unquoted paths, immune to core.quotePath quoting.
+// Any committed path outside the matcher returns ErrCommitOutOfScope
+// naming each violating path; callers invoke it BEFORE the push so a
+// violation leaves origin untouched.
+func (p *Pusher) assertCommitInScope(ctx context.Context, repoDir, headSHA string, scopeFiles []string) error {
+	out, err := p.runOut(ctx, repoDir, "diff-tree", "-r", "-z", "--no-commit-id", "--name-only", headSHA)
+	if err != nil {
+		return fmt.Errorf("gitops: diff-tree %s: %w", headSHA, err)
+	}
+	matcher := newScopeMatcher(scopeFiles)
+	var violations []string
+	for _, path := range strings.Split(out, "\x00") {
+		if path == "" {
+			continue
+		}
+		if !matcher.matches(path) {
+			violations = append(violations, path)
+		}
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("%w: commit %s contains %d path(s) outside the declared scope.files: %s",
+			ErrCommitOutOfScope, headSHA, len(violations), strings.Join(violations, ", "))
+	}
+	return nil
+}
+
+// MissingScopeFiles enforces the pre-push scope-completeness (shortfall) gate
+// (#1151): it enumerates the file set the commit at headSHA changed relative to
+// its parent and returns BOTH the subset of declared CONCRETE paths the commit
+// did NOT touch (missing) and the full committed path set (committed). It is the
+// inverse of assertCommitInScope — that proves every committed path is declared,
+// this proves every declared concrete path is committed.
+//
+// It runs `git diff-tree -r -z --no-commit-id --name-only <headSHA>` — the same
+// NUL-separated, quotePath-immune enumeration assertCommitInScope relies on (the
+// commit is always parented, so diff-tree lists its FULL change set against the
+// parent, not an incremental delta). A delete-operation declared path the commit
+// actually deletes shows up as a changed (status D) path, so it counts as
+// touched and does not false-trip. Trailing-slash directory-prefix declared
+// entries are skipped (newScopeMatcher's split semantics) — a folded directory
+// cannot require any specific touched path — so only exact-match concrete paths
+// are required. Non-repo-relative declared entries (absolute, or '..'-traversal)
+// are skipped too: a `git diff-tree --name-only` file set is always
+// repo-relative, so such a path can never match a committed path and counting it
+// toward the shortfall would be a guaranteed false-trip — the defensive
+// companion (#1155) to the #730 prose-extractor fix.
+// The returned committed set lets the caller render the precise
+// "declared N scope files, committed M" message and populate the
+// scope_files_missing event from real data rather than a recomputation.
+//
+// Package-level (not a *Pusher method) like UntrackedPaths: the caller is the
+// VerifyCommit closure with no *Pusher in scope.
+func MissingScopeFiles(ctx context.Context, repoDir, headSHA string, declared []string) (missing []string, committed []string, err error) {
+	out, err := (&Pusher{}).runOut(ctx, repoDir, "diff-tree", "-r", "-z", "--no-commit-id", "--name-only", headSHA)
+	if err != nil {
+		return nil, nil, fmt.Errorf("gitops: diff-tree %s: %w", headSHA, err)
+	}
+	present := make(map[string]bool)
+	for _, path := range strings.Split(out, "\x00") {
+		if path == "" {
+			continue
+		}
+		if !present[path] {
+			present[path] = true
+			committed = append(committed, path)
+		}
+	}
+	// Require only the exact-match concrete declared paths: a trailing-slash
+	// entry is a folded directory prefix (#824) that cannot require any specific
+	// touched path. Iterate the declared slice (not newScopeMatcher's map) to
+	// keep the missing list order-preserving.
+	for _, d := range declared {
+		if strings.HasSuffix(d, "/") {
+			continue
+		}
+		// A non-repo-relative declared path (absolute, or '..'-traversal) can
+		// never appear in a repo-relative diff-tree file set, so requiring it
+		// would be a guaranteed false-trip. The #730 prose extractor now drops
+		// such tokens at the source; this is the defensive companion (#1155).
+		if strings.HasPrefix(d, "/") || strings.Contains(d, "..") {
+			continue
+		}
+		if !present[d] {
+			missing = append(missing, d)
+		}
+	}
+	return missing, committed, nil
+}
+
+// hasDirPrefix reports whether path lies under any of the trailing-slash
+// directory prefixes (#824). `git status --porcelain -uall` lists each
+// created file by its full repo-relative path, so a file inside a folded
+// directory (e.g. `corpus/newcase/`) surfaces as `corpus/newcase/x.json` and
+// matches the prefix. An empty prefix list short-circuits to false.
+func hasDirPrefix(path string, dirPrefixes []string) bool {
+	for _, prefix := range dirPrefixes {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// UntrackedPaths returns the subset of candidates that git reports as
+// untracked (created, non-gitignored) in repoDir — i.e. brand-new files
+// the working tree carries that are not in the index. It runs
+// `git ls-files --others --exclude-standard` (the supported enumeration of
+// untracked, non-ignored files) and intersects the result with candidates.
+//
+// This isolates the created-vs-modified distinction the fix-up scope gate
+// (#818) needs: a modified-but-out-of-scope tracked file is flag-only drift
+// (ADR-027), but a CREATED out-of-scope file would be silently stripped from a
+// fix-up's scope-only commit while the in-scope change that references it lands.
+// It is a package-level function (not a *Pusher method) because the caller is a
+// VerifyCommit closure with no *Pusher in scope, matching the package-level
+// gate helpers.
+func UntrackedPaths(ctx context.Context, repoDir string, candidates []string) ([]string, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	out, err := (&Pusher{}).runOut(ctx, repoDir, "ls-files", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, fmt.Errorf("gitops: ls-files --others: %w", err)
+	}
+	untracked := make(map[string]bool)
+	for _, line := range strings.Split(out, "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			untracked[p] = true
+		}
+	}
+	var created []string
+	for _, c := range candidates {
+		if untracked[c] {
+			created = append(created, c)
+		}
+	}
+	return created, nil
+}
+
+// CaptureHead records the operator's current checkout position so it can be
+// restored after an implement/fix-up pass moves HEAD onto the run branch
+// (#911). It returns the short branch name on an attached HEAD, or the raw
+// commit SHA with detached=true on a detached HEAD (the hosted
+// actions/checkout shape, where the workflow checks out a SHA rather than a
+// branch). Either value is a valid restore target for `git checkout --force`.
+//
+// `git symbolic-ref --quiet --short HEAD` prints the branch short name and
+// exits 0 on an attached HEAD; on a detached HEAD it exits non-zero (with
+// --quiet suppressing the error text), which is how the detached case is
+// detected. It is a package-level function (not a *Pusher method) to mirror
+// UntrackedPaths — the caller has no *Pusher in scope.
+func CaptureHead(ctx context.Context, repoDir string) (ref string, detached bool, err error) {
+	out, serr := (&Pusher{}).runOut(ctx, repoDir, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if serr == nil {
+		if branch := strings.TrimSpace(out); branch != "" {
+			return branch, false, nil
+		}
+	}
+	// Detached HEAD (or symbolic-ref produced no name): fall back to the SHA.
+	sha, rerr := (&Pusher{}).runOut(ctx, repoDir, "rev-parse", "HEAD")
+	if rerr != nil {
+		return "", false, fmt.Errorf("gitops: capture HEAD: %w", rerr)
+	}
+	return strings.TrimSpace(sha), true, nil
+}
+
+// ErrBranchCheckedOutElsewhere is the fix-up preflight sentinel (#1549): the
+// run branch CheckoutRemoteBranch is about to `checkout -B` is already checked
+// out in ANOTHER linked worktree of the same gitdir (typically the operator's
+// main working tree). git-worktree(1) permits a given branch in at most one
+// linked worktree, so the on-branch `checkout -B` would fail with a raw
+// exit-128 `'<branch>' is already used by worktree at '<path>'` that names
+// neither the cause class nor the recovery. CheckoutRemoteBranch detects the
+// competing worktree BEFORE the checkout (and before the fetch) and returns a
+// message wrapping this sentinel naming the blocking path and the recovery, so
+// the runner call site can classify it via errors.Is and surface a
+// self-diagnosing reason token (fixup_base_worktree_conflict) instead of the
+// generic fixup_base_checkout.
+var ErrBranchCheckedOutElsewhere = errors.New("gitops: run branch already checked out in another worktree")
+
+// CheckoutRemoteBranch fetches refs/heads/<branch> from the named remote
+// and checks the local working tree out onto it, returning the fetched tip
+// SHA so the caller can run the ADR-035 lineage comparison against the
+// stage's recorded head (#967). It is the fix-up pass's base-establishment
+// primitive: instead of inheriting the operator's incidental checkout, the
+// runner pins the working tree to the live PR-branch tip before the agent
+// is invoked.
+//
+// Before fetching, it runs a preflight (worktreeHoldingBranch) that detects a
+// COMPETING linked worktree already holding <branch>: the on-branch
+// `checkout -B <branch>` collides with such a worktree (git-worktree(1) allows
+// a branch in at most one linked worktree), so the preflight returns a
+// distinct, actionable error wrapping ErrBranchCheckedOutElsewhere rather than
+// letting the checkout fail with a raw git-128. The preflight runs FIRST — no
+// network round-trip needed and the conflict path is unit-testable without a
+// remote. Resetting <branch> in the CURRENT worktree via `checkout -B` is
+// legal (the operator's incidental checkout of the very run branch), so the
+// current worktree is excluded from the detection. CheckoutRemoteBranchDetached
+// needs no such preflight: a detached HEAD claims no branch name and never
+// collides (#1361).
+//
+// The fetch uses an explicit refspec `+refs/heads/<branch>:<trackingRef>`
+// where trackingRef is refs/remotes/<remote>/<branch> derived from the SAME
+// remote the fetch targets — fetch source and compared/checked-out ref stay
+// in lockstep by construction, never a hard-coded "origin" against a
+// different remote. Per git-fetch(1), a refspec given on the command line
+// overrides the configured fetch refspecs and an explicit destination ref
+// is updated directly (the leading + forces a non-fast-forward update), so
+// the tracking ref deterministically holds the fetched tip regardless of
+// the repo's fetch config. The checkout is `checkout -B <branch>
+// <trackingRef>`, resetting any stale local branch of the same name to the
+// fetched tip.
+//
+// Auth: when pushToken is non-empty and the remote resolves to an http(s)
+// URL, the fetch authenticates per-invocation with a freshly-minted token via
+// AuthEnvForRemote's process-scoped extraheader entries, which also RESET any
+// stale persisted extraheader on the shared config so a fix-up base-checkout
+// fetch cannot die on a polluted header (the run-0ae81e43 failure, #1951).
+// An empty pushToken, a non-http remote, or an unresolvable remote falls back
+// to ambient auth (byte-identical to before) — in the hosted Actions flow
+// actions/checkout's live extraheader authenticates, and for local-dev /
+// bare-repo tests file remotes need no auth at all. Like CaptureHead /
+// RestoreHead it is a package-level function because the caller has no
+// *Pusher in scope.
+func CheckoutRemoteBranch(ctx context.Context, repoDir, remote, branch, pushToken string) (tipSHA string, err error) {
+	if branch == "" {
+		return "", errors.New("gitops: branch required")
+	}
+	p := &Pusher{}
+	competing, err := worktreeHoldingBranch(ctx, p, repoDir, branch)
+	if err != nil {
+		return "", err
+	}
+	if competing != "" {
+		return "", fmt.Errorf("gitops: %w: run branch %q is checked out in worktree %q — switch that tree off the branch (git checkout main) and re-dispatch; budget intact", ErrBranchCheckedOutElsewhere, branch, competing)
+	}
+	authEnv := AuthEnvForRemote(ctx, repoDir, remote, pushToken)
+	trackingRef, tip, err := fetchRemoteBranchTip(ctx, p, repoDir, remote, branch, authEnv)
+	if err != nil {
+		return "", err
+	}
+	if err := p.run(ctx, repoDir, "checkout", "-B", branch, trackingRef); err != nil {
+		return "", fmt.Errorf("gitops: checkout -B %s %s: %w", branch, trackingRef, err)
+	}
+	return tip, nil
+}
+
+// worktreeHoldingBranch reports the path of any OTHER linked worktree of
+// repoDir's shared gitdir that currently has <branch> checked out, or "" when
+// none does. It identifies the CURRENT worktree via `git rev-parse
+// --show-toplevel` and excludes it (resetting the branch in the current
+// worktree via `checkout -B` is legal), then parses `git worktree list
+// --porcelain` — one record per worktree, a `worktree <abs-path>` line and,
+// for a branch checkout, a `branch refs/heads/<name>` line (a detached
+// worktree emits `detached` instead) — mirroring the porcelain parse in
+// runner/cmd/fishhawk-runner/worktree.go listWorktreePaths. Paths are compared
+// canonicalized (symlink-resolved) so a macOS /var vs /private/var mismatch
+// does not read a real match as a miss.
+func worktreeHoldingBranch(ctx context.Context, p *Pusher, repoDir, branch string) (string, error) {
+	top, err := p.runOut(ctx, repoDir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", fmt.Errorf("gitops: rev-parse --show-toplevel: %w", err)
+	}
+	current := canonWorktreePath(strings.TrimSpace(top))
+
+	out, err := p.runOut(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", fmt.Errorf("gitops: worktree list --porcelain: %w", err)
+	}
+	want := "branch refs/heads/" + branch
+	var wtPath string
+	for _, line := range strings.Split(out, "\n") {
+		if wt, ok := strings.CutPrefix(line, "worktree "); ok {
+			wtPath = strings.TrimSpace(wt)
+			continue
+		}
+		if strings.TrimSpace(line) == want && wtPath != "" {
+			if canonWorktreePath(wtPath) != current {
+				return wtPath, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// canonWorktreePath resolves symlinks where possible, falling back to an
+// absolute/cleaned path when the target cannot be resolved, so worktree paths
+// from `git worktree list` and `git rev-parse --show-toplevel` compare equal
+// despite a /var vs /private/var symlink split.
+func canonWorktreePath(pth string) string {
+	if r, err := filepath.EvalSymlinks(pth); err == nil {
+		return r
+	}
+	if abs, err := filepath.Abs(pth); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(pth)
+}
+
+// fetchRemoteBranchTip is the shared fetch+rev-parse prologue of
+// CheckoutRemoteBranch and CheckoutRemoteBranchDetached. It fetches
+// refs/heads/<branch> from the named remote into the remote-tracking ref
+// refs/remotes/<remote>/<branch> via the explicit refspec (see
+// CheckoutRemoteBranch's doc for the lockstep / non-fast-forward rationale)
+// and returns that trackingRef plus the fetched tip SHA. The two checkout
+// variants diverge only in HOW they move the working tree onto that tip:
+// on-branch `checkout -B` (fix-up) vs. detached `checkout --detach` (the
+// decomposed-child base, #1361).
+//
+// authEnv carries the run token's process-scoped auth (authConfigEnv's
+// GIT_CONFIG_* entries, resolved by AuthEnvForRemote) so the fetch
+// authenticates per-invocation with a fresh credential and neutralizes any
+// stale persisted extraheader on the shared config (#1951) — a nil authEnv
+// falls back to ambient auth (byte-identical to before this seam existed).
+func fetchRemoteBranchTip(ctx context.Context, p *Pusher, repoDir, remote, branch string, authEnv []string) (trackingRef, tipSHA string, err error) {
+	remote = orDefault(remote, DefaultRemote)
+	trackingRef = fmt.Sprintf("refs/remotes/%s/%s", remote, branch)
+	if err := p.runEnv(ctx, repoDir, authEnv, "fetch", remote,
+		fmt.Sprintf("+refs/heads/%s:%s", branch, trackingRef)); err != nil {
+		return "", "", fmt.Errorf("gitops: fetch %s from %s: %w", branch, remote, err)
+	}
+	tip, err := p.runOut(ctx, repoDir, "rev-parse", trackingRef)
+	if err != nil {
+		return "", "", fmt.Errorf("gitops: rev-parse %s: %w", trackingRef, err)
+	}
+	return trackingRef, strings.TrimSpace(tip), nil
+}
+
+// CheckoutRemoteBranchDetached is the decomposed-child base-establishment
+// path (#1361). Like CheckoutRemoteBranch it fetches the base branch tip
+// from the named remote (sharing the same explicit-refspec fetch prologue),
+// but it then moves the working tree onto that tip with `git checkout
+// --detach <tipSHA>` — a DETACHED HEAD that claims NO branch name.
+//
+// This is what fixes the #1361 collision. The on-branch `checkout -B main`
+// claims the gitdir-global `main` branch name, which git refuses when the
+// operator's primary checkout already has `main` checked out in another
+// linked worktree (`fatal: 'main' is already used by worktree at ...`). That
+// killed BOTH the run_children --parallel-isolate child (which runs in its
+// own run-<child> worktree) and the host fishhawk_dispatch_stage child (which
+// shares the run-<parent> worktree) at child_base_checkout. A detached HEAD
+// claims no branch name, so it never collides with the operator's primary
+// `main` worktree.
+//
+// The decomposed-child commit path does not require HEAD to be ON the base
+// branch: CommitAndPush cuts each per-slice sole-writer branch fresh from a
+// freshly-fetched origin/<base> (freshFetchBase routing, ADR-035), so
+// establishing the working tree at the base tip via a detached HEAD is
+// sufficient. Auth mirrors CheckoutRemoteBranch: env-scoped fresh-token auth
+// (with the stale-header reset) when pushToken is supplied and the remote is
+// http(s), ambient fallback otherwise (#1951). The function is package-level
+// for the same reasons as CheckoutRemoteBranch.
+func CheckoutRemoteBranchDetached(ctx context.Context, repoDir, remote, branch, pushToken string) (tipSHA string, err error) {
+	if branch == "" {
+		return "", errors.New("gitops: branch required")
+	}
+	p := &Pusher{}
+	authEnv := AuthEnvForRemote(ctx, repoDir, remote, pushToken)
+	_, tip, err := fetchRemoteBranchTip(ctx, p, repoDir, remote, branch, authEnv)
+	if err != nil {
+		return "", err
+	}
+	if err := p.run(ctx, repoDir, "checkout", "--detach", tip); err != nil {
+		return "", fmt.Errorf("gitops: checkout --detach %s: %w", tip, err)
+	}
+	return tip, nil
+}
+
+// FetchBaseTip fetches refs/heads/<branch> from the named remote into the
+// remote-tracking ref refs/remotes/<remote>/<branch> and returns the fetched
+// tip SHA, WITHOUT moving the working tree. It is the checkout-less sibling of
+// CheckoutRemoteBranch / CheckoutRemoteBranchDetached, sharing the same
+// explicit-refspec fetch prologue (fetchRemoteBranchTip): the runner uses it
+// to re-anchor the policy-gate/review diff to the CURRENT base-branch tip
+// (matching what GitHub renders on the PR) before merge-basing, so a long-lived
+// run whose local base ref lags the advanced remote no longer folds the base's
+// unrelated advance into the staged diff (#1975). Because it only fetches (no
+// checkout), it never touches the working tree the fix-up agent's edits live on.
+//
+// Auth mirrors the checkout variants: when pushToken is supplied and the remote
+// is http(s), the fetch authenticates per-invocation via AuthEnvForRemote's
+// env-scoped fresh-token entries (which reset any stale persisted extraheader);
+// an empty pushToken, a non-http remote, or an unresolvable remote falls back to
+// ambient auth (#1951). It is package-level for the same reason as the checkout
+// variants: the caller has no *Pusher in scope.
+func FetchBaseTip(ctx context.Context, repoDir, remote, branch, pushToken string) (tipSHA string, err error) {
+	if branch == "" {
+		return "", errors.New("gitops: branch required")
+	}
+	p := &Pusher{}
+	authEnv := AuthEnvForRemote(ctx, repoDir, remote, pushToken)
+	_, tip, err := fetchRemoteBranchTip(ctx, p, repoDir, remote, branch, authEnv)
+	if err != nil {
+		return "", err
+	}
+	return tip, nil
+}
+
+// RemoteHasBranch reports whether branch exists on the named remote by
+// querying the remote DIRECTLY with `git ls-remote --heads <remote>
+// refs/heads/<branch>` (remote defaulting to DefaultRemote, matching
+// fetchRemoteBranchTip). It reports true iff the command succeeds AND its
+// stdout is non-empty: `git ls-remote` exits 0 with EMPTY output for a
+// no-match (a branch absent on the remote is NOT an error), so existence
+// must be derived from the output, not the exit code alone.
+//
+// Unlike `git show-ref --verify refs/remotes/origin/<branch>` — which reads
+// only LOCAL tracking refs — this queries the actual remote, so a branch
+// freshly created via the GitHub API is visible without a prior fetch. That
+// is the #1363 fix: a native depends_on wave-N decomposed child bases on the
+// integrate-wave CONSOLIDATED branch, which the MCP creates on GitHub via
+// CreateRef/MergeBranch and which therefore NEVER enters the local runner's
+// tracking refs. The local-tracking show-ref guard always returned false for
+// it, so the child-base establishment block silently no-oped and the
+// dependent slice ran against ambient HEAD (plain main) — unable to compile
+// against its predecessors, failing wave fan-in (slice_integration_error).
+//
+// It returns (exists, error) rather than swallowing the error: the caller
+// (the runner's wave-base block) must DISTINGUISH a genuine branch-absence
+// (success + empty output → false, nil → legitimate graceful skip preserving
+// the #1302 degrade contract) from a remote-query FAILURE (network/auth/
+// transient ls-remote error → false, err), which on a decomposed child with
+// an expected base must fail loud rather than silently degrade to running
+// against ambient HEAD and reintroducing the #1363 symptom. The (exists,
+// error) fail-loud-vs-degrade contract is unchanged by the #1951 auth thread.
+//
+// Auth mirrors the checkout variants: when pushToken is supplied and the
+// remote is http(s), the ls-remote authenticates per-invocation via
+// AuthEnvForRemote's env-scoped fresh-token entries (which reset any stale
+// persisted extraheader), else it falls back to ambient auth (#1951).
+func RemoteHasBranch(ctx context.Context, repoDir, remote, branch, pushToken string) (bool, error) {
+	if branch == "" {
+		return false, errors.New("gitops: branch required")
+	}
+	remote = orDefault(remote, DefaultRemote)
+	authEnv := AuthEnvForRemote(ctx, repoDir, remote, pushToken)
+	out, err := (&Pusher{}).runOutEnv(ctx, repoDir, authEnv, "ls-remote", "--heads", remote, "refs/heads/"+branch)
+	if err != nil {
+		return false, fmt.Errorf("gitops: ls-remote %s %s: %w", remote, branch, err)
+	}
+	return strings.TrimSpace(out) != "", nil
+}
+
+// observeRemoteHead returns the current commit SHA of refs/heads/<branch> on
+// the remote reachable at remoteURL, or "" when the branch does not exist
+// there. It queries the remote DIRECTLY (`git ls-remote <remoteURL>
+// refs/heads/<branch>`) rather than a local tracking ref, so it works on the
+// FreshFetchBase worktree where no refs/remotes/<remote>/<branch> exists (#1872).
+// It is the observed expected-value bound into a --force-with-lease on a URL
+// push: a stale self-owned ref is overwritten exactly as observed, while a ref
+// that moved between observation and push fails the lease and the push fails
+// loud. `git ls-remote` exits 0 with EMPTY stdout for a no-match, so absence is
+// derived from the output (empty SHA), not the exit code.
+//
+// env carries the run token's process-scoped auth (authConfigEnv's GIT_CONFIG_*
+// entries) so the ls-remote authenticates per-invocation with the same fresh
+// credential the push uses (#1933) — a nil env falls back to ambient auth.
+func (p *Pusher) observeRemoteHead(ctx context.Context, repoDir, remoteURL, branch string, env []string) (string, error) {
+	out, err := p.runOutEnv(ctx, repoDir, env, "ls-remote", remoteURL, "refs/heads/"+branch)
+	if err != nil {
+		return "", fmt.Errorf("gitops: ls-remote %s %s: %w", remoteURL, branch, err)
+	}
+	line := strings.TrimSpace(out)
+	if line == "" {
+		return "", nil
+	}
+	// Format: "<sha>\trefs/heads/<branch>". Take the leading SHA field.
+	if fields := strings.Fields(line); len(fields) > 0 {
+		return fields[0], nil
+	}
+	return "", nil
+}
+
+// RemoteConfigured reports whether the named remote (defaulting to
+// DefaultRemote) is configured in repoDir, via `git remote get-url <remote>`:
+// a configured remote prints its URL and exits 0, while an unconfigured one
+// exits non-zero ("No such remote"). It is the runner's not-wired-vs-transient
+// discriminator for a RemoteHasBranch failure (#1363): an ls-remote error
+// against a remote that is NOT configured is the "GitHub not wired" degrade
+// state (#1302) — the local-runner / bare-checkout shape with no origin — which
+// must gracefully skip the wave-base establishment to ambient HEAD, NOT fail
+// loud. A genuine transient ls-remote failure (network/auth/SSH-agent drop)
+// against a CONFIGURED remote stays fail-loud. It collapses every probe failure
+// (unconfigured, or git itself unavailable) to a single false because the
+// caller only consults it on an already-errored RemoteHasBranch path, where
+// "cannot confirm the remote is wired" is exactly the skip-eligible case.
+func RemoteConfigured(ctx context.Context, repoDir, remote string) bool {
+	remote = orDefault(remote, DefaultRemote)
+	out, err := (&Pusher{}).runOut(ctx, repoDir, "remote", "get-url", remote)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(out) != ""
+}
+
+// AuthEnvForRemote resolves the named remote's URL and builds the same
+// process-scoped git-config auth entries authConfigEnv produces for the push
+// path, so a PRE-INVOKE remote-touching git operation (the fix-up base-checkout
+// fetch, the decomposed-child base fetch, the wave-base ls-remote, the
+// acceptance-tree object fetch) can authenticate per-invocation with a freshly
+// minted installation token AND reset any stale persisted extraheader on the
+// shared config — the run-0ae81e43 fix-up_base_checkout failure, where a stale
+// http.extraheader left in the operator's shared worktree config killed the
+// fetch (#1951). It returns the GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/
+// GIT_CONFIG_VALUE_n entries (reset entry + fresh AUTHORIZATION header),
+// scoped to whichever single git invocation they are passed to via
+// runEnv/runOutEnv — nothing is written to any config file.
+//
+// It degrades to nil — ambient auth, byte-identical to the pre-#1951 behavior —
+// when pushToken is empty (no credential to inject), the named remote is not
+// configured (`git remote get-url` fails), the resolved remote URL is not
+// http/https (SSH / file-path remotes, where authConfigEnv also no-ops), or
+// authConfigEnv errors. Degrade-to-nil rather than error is deliberate: the
+// env auth is an ENHANCEMENT over the prior ambient path, and any real remote
+// problem surfaces on the subsequent fetch/ls-remote itself, not here. On a
+// github_actions run this preserves actions/checkout's live extraheader as the
+// ambient fallback on the degrade path while upgrading the normal path to
+// self-sufficient fresh-token auth.
+func AuthEnvForRemote(ctx context.Context, repoDir, remote, pushToken string) []string {
+	if pushToken == "" {
+		return nil
+	}
+	remote = orDefault(remote, DefaultRemote)
+	out, err := (&Pusher{}).runOut(ctx, repoDir, "remote", "get-url", remote)
+	if err != nil {
+		return nil
+	}
+	remoteURL := strings.TrimSpace(out)
+	if remoteURL == "" {
+		return nil
+	}
+	env, err := authConfigEnv(remoteURL, pushToken)
+	if err != nil {
+		return nil
+	}
+	return env
+}
+
+// RestoreHead returns the operator's checkout to ref via `git checkout
+// --force` (#911). After an implement/fix-up pass the runner has switched
+// HEAD onto the run branch (via CommitAndPush's `checkout -b`/`-B`), and on a
+// failed pass the tree is also dirty (staged+unstaged tracked modifications).
+// --force is required so the switch is not refused by those modifications: it
+// discards staged and unstaged changes to TRACKED files and moves HEAD off the
+// run branch. A committed run-branch commit is NOT lost — the run branch ref
+// still points at it (and on the success path it was already pushed to
+// origin); restoring only moves HEAD off the branch.
+//
+// Untracked files are intentionally left in place: `git checkout --force` does
+// not remove them, and a `git clean` to do so would risk deleting operator
+// files the run never touched. The caller invokes this best-effort and
+// log-only — a restore failure must never override the push's primary outcome.
+func RestoreHead(ctx context.Context, repoDir, ref string) error {
+	if err := (&Pusher{}).run(ctx, repoDir, "checkout", "--force", ref); err != nil {
+		return fmt.Errorf("gitops: restore HEAD to %s: %w", ref, err)
+	}
+	return nil
+}
+
+// DirtyPaths enumerates every dirty repo-relative path in repoDir — staged,
+// unstaged, and untracked alike — via `git status --porcelain -uall`. -uall
+// lists untracked files inside a brand-new directory individually rather than
+// collapsing them to one directory entry, the same per-file enumeration
+// rationale as StageScoped (#691): the caller compares these paths against
+// per-file drift lists, so a folded directory entry would never match. The
+// runner captures this snapshot BEFORE the agent is invoked (#943) so the
+// post-stage drift cleanup can tell operator pre-existing edits apart from
+// agent-introduced drift. It is a package-level function (not a *Pusher
+// method) to mirror CaptureHead / UntrackedPaths — the run() call site has no
+// *Pusher in scope.
+func DirtyPaths(ctx context.Context, repoDir string) ([]string, error) {
+	out, err := (&Pusher{}).runOut(ctx, repoDir, "status", "--porcelain", "-uall")
+	if err != nil {
+		return nil, fmt.Errorf("gitops: status: %w", err)
+	}
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if p := porcelainPath(line); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
+}
+
+// CleanDriftPaths reverts the given drift paths via a pathspec-limited
+// `git stash push --include-untracked -- <paths...>` followed by `git stash
+// drop` (#943). One mechanism covers tracked-modified, tracked-deleted, and
+// untracked drift in a single step; --include-untracked extends the pathspec
+// to untracked files (git >= 2.13). When the named paths turn out to be clean
+// the push is a "No local changes" no-op (exit 0, no stash entry created) and
+// that is treated as success — the entry-created probe below guards the drop
+// so a pre-existing operator stash entry is never destroyed. If the drop
+// fails, the entry is left on the stash stack (recoverable via `git stash
+// list`) and an annotated error is returned for the caller to log.
+//
+// Known limitation: a rename's source-path deletion is not in the drift list
+// (porcelainPath returns the destination), so a renamed-as-drift source may
+// stay dirty — rare, flag-only, matching ADR-027's non-blocking drift posture.
+func CleanDriftPaths(ctx context.Context, repoDir string, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	p := &Pusher{}
+	created, err := stashPushPaths(ctx, p, repoDir, "fishhawk: drift-excluded paths", paths)
+	if err != nil {
+		return fmt.Errorf("gitops: stash drift paths: %w", err)
+	}
+	if !created {
+		// The named paths were already clean — nothing to revert.
+		return nil
+	}
+	if err := p.run(ctx, repoDir, "stash", "drop"); err != nil {
+		return fmt.Errorf("gitops: drop drift stash (entry left recoverable via `git stash list`): %w", err)
+	}
+	return nil
+}
+
+// RestoreHeadPreserving is RestoreHead with a preserved-paths carve-out
+// (#943): the named paths — operator edits that pre-dated the agent — are
+// stashed before the forced checkout (which would otherwise discard tracked
+// modifications) and reapplied after it. An empty preserve set delegates to
+// RestoreHead unchanged. The reapply reuses popStash's #989 conflict
+// handling: a pop conflict aborts cleanly (reset --hard), leaves the stash
+// entry intact and recoverable via `git stash list`, and returns a typed
+// error for the caller to log — operator content is never silently
+// destroyed. Like RestoreHead, callers invoke this best-effort and log-only.
+func RestoreHeadPreserving(ctx context.Context, repoDir, ref string, preserve []string) error {
+	if len(preserve) == 0 {
+		return RestoreHead(ctx, repoDir, ref)
+	}
+	p := &Pusher{}
+	created, err := stashPushPaths(ctx, p, repoDir, "fishhawk: operator pre-existing edits", preserve)
+	if err != nil {
+		return fmt.Errorf("gitops: stash operator edits: %w", err)
+	}
+	if err := p.run(ctx, repoDir, "checkout", "--force", ref); err != nil {
+		if created {
+			return fmt.Errorf("gitops: restore HEAD to %s (operator edits stashed; recover via `git stash pop`): %w", ref, err)
+		}
+		return fmt.Errorf("gitops: restore HEAD to %s: %w", ref, err)
+	}
+	if !created {
+		return nil
+	}
+	if err := p.popStash(ctx, repoDir); err != nil {
+		return fmt.Errorf("gitops: reapply operator edits after restore (stash entry recoverable via `git stash list`): %w", err)
+	}
+	return nil
+}
+
+// stashPushPaths runs a pathspec-limited `git stash push --include-untracked`
+// and reports whether an entry was actually created. The created probe
+// (refs/stash before vs after) is load-bearing: stash push exits 0 with "No
+// local changes to save" when the named paths are clean, and a blind follow-up
+// drop/pop would then destroy or replay a PRE-EXISTING stash entry the
+// operator owns.
+func stashPushPaths(ctx context.Context, p *Pusher, repoDir, message string, paths []string) (created bool, err error) {
+	before := stashTip(ctx, p, repoDir)
+	args := append([]string{"stash", "push", "--include-untracked", "-m", message, "--"}, paths...)
+	if err := p.run(ctx, repoDir, args...); err != nil {
+		return false, err
+	}
+	after := stashTip(ctx, p, repoDir)
+	return after != "" && after != before, nil
+}
+
+// stashTip resolves refs/stash, returning "" when the stash stack is empty.
+func stashTip(ctx context.Context, p *Pusher, repoDir string) string {
+	out, err := p.runOut(ctx, repoDir, "rev-parse", "--verify", "--quiet", "refs/stash")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// porcelainPath extracts the repo-relative path from one `git status
+// --porcelain` line. Returns "" for blank/short lines. For a rename
+// ("R  old -> new") it returns the destination path, which is what a
+// plan declares for a rename. Surrounding quotes (core.quotePath, used
+// for paths with special characters) are stripped.
+func porcelainPath(line string) string {
+	// Minimum line is "XY p": two status codes, a space, one path char.
+	if len(line) < 4 {
+		return ""
+	}
+	rest := line[3:]
+	if idx := strings.Index(rest, " -> "); idx >= 0 {
+		rest = rest[idx+len(" -> "):]
+	}
+	return strings.Trim(rest, `"`)
+}
+
+// authConfigEnv builds the process-scoped git configuration environment that
+// authenticates a single remote-touching git command with the run's
+// installation token, WITHOUT writing anything to any config file. It returns
+// the GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n entries (git
+// >= 2.31) that set `http.<host>.extraheader` for the duration of the one git
+// invocation they are passed to via runEnv/runOutEnv:
+//
+//   - entry 0 sets the SAME key to an EMPTY value, which per git-config(1)
+//     resets the extra-header list to empty — neutralizing any persisted or
+//     ambient extraheader (one actions/checkout wrote, or a stale value a prior
+//     runner version left in a shared worktree config) so it cannot ride along
+//     as a duplicate Authorization header (the #199/#200 failure);
+//   - entry 1 sets the fresh `AUTHORIZATION: basic <b64(x-access-token:token)>`.
+//
+// Because the header lives in the process environment, not a config file,
+// nothing needs cleanup on ANY exit path — including SIGKILL, which a
+// defer-based cleanup of a persistent write could never cover. This is the
+// #1933 fix: the former persistent `git config --local` write leaked the
+// ~1h-TTL token into the operator's shared $GIT_COMMON_DIR/config, where it
+// outlived the run and broke every subsequent operator HTTPS git op with a 401.
+//
+// It returns nil (ambient auth, byte-identical to the pre-token behavior) when
+// pushToken is empty, or when remoteURL is not http/https (file-path bare-repo
+// tests, SSH remotes). http:// is accepted alongside https:// deliberately:
+// production RemoteURLs are always https://github.com/..., and an http URL only
+// arises in tests / self-hosted setups where the header IS the intended auth —
+// it is what makes the dumb-HTTP end-to-end test possible without a network.
+func authConfigEnv(remoteURL, pushToken string) ([]string, error) {
+	if pushToken == "" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(remoteURL, "https://") && !strings.HasPrefix(remoteURL, "http://") {
+		return nil, nil
+	}
+	host, err := pushHost(remoteURL)
+	if err != nil {
+		return nil, fmt.Errorf("gitops: parse remote URL: %w", err)
+	}
+	key := "http." + host + ".extraheader"
+	header := "AUTHORIZATION: basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+pushToken))
+	return []string{
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=" + key,
+		"GIT_CONFIG_VALUE_0=",
+		"GIT_CONFIG_KEY_1=" + key,
+		"GIT_CONFIG_VALUE_1=" + header,
+	}, nil
+}
+
+// pushHost extracts the `<scheme>://<host>/` string git config keys
+// scope extraheader to. Mirrors actions/checkout's convention exactly
+// so a `--replace-all` overwrites the existing entry rather than
+// appending a duplicate.
+func pushHost(remoteURL string) (string, error) {
+	u, err := url.Parse(remoteURL)
+	if err != nil {
+		return "", err
+	}
+	return u.Scheme + "://" + u.Host + "/", nil
+}
+
+// run invokes git with cwd=dir, returning a wrapped error including
+// stderr on failure so callers can see what git complained about.
+func (p *Pusher) run(ctx context.Context, dir string, gitArgs ...string) error {
+	return p.runEnv(ctx, dir, nil, gitArgs...)
+}
+
+// runEnv is run with extra process-environment entries (e.g. authConfigEnv's
+// GIT_CONFIG_* auth entries). A nil/empty env inherits the parent environment
+// unchanged; a non-empty env runs the git command with
+// cmd.Env = os.Environ() + env for that single invocation.
+func (p *Pusher) runEnv(ctx context.Context, dir string, env []string, gitArgs ...string) error {
+	_, err := p.runOutEnv(ctx, dir, env, gitArgs...)
+	return err
+}
+
+// runOut invokes git with cwd=dir and returns the captured stdout
+// trimmed of trailing newlines. stderr is folded into the returned
+// error on non-zero exit.
+func (p *Pusher) runOut(ctx context.Context, dir string, gitArgs ...string) (string, error) {
+	return p.runOutEnv(ctx, dir, nil, gitArgs...)
+}
+
+// runOutEnv is runOut with extra process-environment entries. When env is
+// non-empty the child runs with cmd.Env = os.Environ() + env, scoping the
+// auth GIT_CONFIG_* entries to that single invocation and writing nothing to
+// any config file; a nil/empty env leaves cmd.Env nil so the child inherits
+// the parent environment byte-identically to before this seam existed.
+func (p *Pusher) runOutEnv(ctx context.Context, dir string, env []string, gitArgs ...string) (string, error) {
+	binary := p.Binary
+	if binary == "" {
+		binary = "git"
+	}
+	cmdFn := p.Cmd
+	if cmdFn == nil {
+		cmdFn = exec.CommandContext
+	}
+	cmd := cmdFn(ctx, binary, gitArgs...)
+	cmd.Dir = dir
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %w (stderr: %s)",
+			strings.Join(gitArgs, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+func orDefault(v, fallback string) string {
+	if v == "" {
+		return fallback
+	}
+	return v
+}

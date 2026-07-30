@@ -1,0 +1,739 @@
+package issuecomment
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+)
+
+// RenderStatusBody returns the markdown body for the sticky status
+// comment (E20.3 / #329). Pure — no IO, no time.Now() — so the
+// caller (`NotifyStatusUpdate` / the transition wiring in E20.4)
+// has full control over what gets surfaced.
+//
+// Composition:
+//
+//  1. Header: "Fishhawk run [<short-id>](<run-url>) — <workflow_id> · <state>"
+//  2. Stage list: one row per stage with a state icon, type name,
+//     and the bare state text. Ordered by sequence.
+//  3. "Latest activity" subsection: up to 3 audit rows rendered as
+//     verb + actor + relative time. Unknown / noisy categories
+//     (status_comment_posted, trace_uploaded, installation_token_issued)
+//     are filtered out so the user-facing surface stays readable.
+//  4. Footer: "View run" link + optional "Pull request" link when
+//     `run.PullRequestURL` is stamped.
+//
+// `recentAudit` is the caller's slice of recent entries (any
+// ordering). The renderer picks the most-recent N (sequence desc)
+// from the interesting subset. `now` is the reference point for
+// the "ago" timestamps; passing the notifier's own `now()` keeps
+// rendering deterministic under test.
+func RenderStatusBody(runRow *run.Run, stages []*run.Stage, recentAudit []*audit.Entry, externalURL string, now time.Time) string {
+	if runRow == nil {
+		return ""
+	}
+	var b strings.Builder
+	// The hidden sticky marker (#1793) leads the body — the SAME anchor marker
+	// RenderAnchorBody emits, because the CLI status-comment read/edit path edits
+	// the SAME anchor comment in place; omitting it here would strip the marker
+	// from the live comment on a CLI edit and defeat orphan re-discovery.
+	b.WriteString(stickyMarker(stickyLocusAnchor, runRow.ID))
+	b.WriteString("\n")
+	writeHeader(&b, runRow, externalURL)
+	b.WriteString("\n")
+	writeStages(&b, stages)
+	if activity := pickActivity(recentAudit, 3); len(activity) > 0 {
+		b.WriteString("\n_Latest activity:_\n")
+		for _, e := range activity {
+			fmt.Fprintf(&b, "- %s · %s\n", renderActivityLine(e, statusActorRenderers), relativeAge(e.Timestamp, now))
+		}
+	}
+	b.WriteString("\n")
+	writeFooter(&b, runRow, externalURL)
+	return b.String()
+}
+
+func writeHeader(b *strings.Builder, r *run.Run, externalURL string) {
+	fmt.Fprintf(b, "**Fishhawk run %s** — `%s` · %s\n",
+		runShortLink(externalURL, r.ID), r.WorkflowID, runStateIcon(r.State)+" "+string(r.State))
+}
+
+func writeStages(b *strings.Builder, stages []*run.Stage) {
+	if len(stages) == 0 {
+		b.WriteString("\n_No stages yet._\n")
+		return
+	}
+	// Stages come back in sequence order from ListStagesForRun; we
+	// re-sort defensively in case the caller hands a different
+	// order, but the typical input is already in the right shape.
+	b.WriteString("\n")
+	for _, s := range stages {
+		fmt.Fprintf(b, "- %s `%s` · %s\n",
+			stageStateIcon(s.State), s.Type, string(s.State))
+	}
+}
+
+// writeFooter joins the "view run" link (omitted when the base URL is unset,
+// #1787) and the optional pull-request link with the middot so an omitted run
+// link leaves no dangling separator.
+func writeFooter(b *strings.Builder, r *run.Run, externalURL string) {
+	var parts []string
+	if link := viewRunLink("View run →", externalURL, r.ID); link != "" {
+		parts = append(parts, link)
+	}
+	if r.PullRequestURL != nil && *r.PullRequestURL != "" {
+		parts = append(parts, fmt.Sprintf("[Pull request →](%s)", *r.PullRequestURL))
+	}
+	b.WriteString(strings.Join(parts, " · "))
+	b.WriteString("\n")
+}
+
+// pickActivity returns up to `limit` interesting audit entries
+// ordered most-recent-first. Categories outside the user-readable
+// set are filtered. Status-comment-posted rows are always filtered
+// (recursive — every transition writes one, but reporting "the
+// status comment was updated" inside the status comment is noise).
+func pickActivity(entries []*audit.Entry, limit int) []*audit.Entry {
+	if limit <= 0 || len(entries) == 0 {
+		return nil
+	}
+	out := make([]*audit.Entry, 0, len(entries))
+	for _, e := range entries {
+		if _, ok := activityCategories[e.Category]; !ok {
+			continue
+		}
+		out = append(out, e)
+	}
+	// Most-recent first.
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j].Sequence > out[i].Sequence {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// activityCategories is the closed set of audit categories the
+// status comment surfaces. Anything else (status_comment_posted
+// itself, trace_uploaded, installation_token_issued, policy_evaluated,
+// etc.) is filtered as system noise. The set tracks the audit-row
+// vocabulary in `backend/internal/audit/categories.md` (conceptual
+// — we don't have a doc, but the source-of-truth list lives in
+// the comments throughout the codebase).
+var activityCategories = map[string]struct{}{
+	"run_dispatched":              {},
+	"plan_generated":              {},
+	"approval_submitted":          {},
+	"plan_approved_via_reaction":  {}, // future, post-E17.4
+	"ci_failure_retry_dispatched": {},
+	"ci_retry_exhausted":          {},
+	"pr_approved_on_github":       {},
+	"pr_review_submitted":         {},
+	"pr_merged":                   {},
+	"pr_closed_without_merge":     {},
+	"stage_retried":               {},
+	// Fan-in outcome of a decomposed parent (E24.7 / #1147). These are
+	// system-actor audit kinds (ADR-041 / #1142) with no dedicated Notifier
+	// method; they render data-drivenly through this activity set so the
+	// living-anchor timeline reflects whether the slices integrated cleanly.
+	"slices_integrated":          {},
+	"slice_integration_conflict": {},
+	// Implement-model resolution at the plan gate (#1013). The operator-gate
+	// slice emits this when a plan-stage approve resolves the implement model;
+	// surfacing it lets the issue thread show which model (and which rung)
+	// will drive the implement stage.
+	"model_resolved": {},
+	// Deploy stage governance trail (E23.5 / #1385, ADR-038). Like
+	// slices_integrated / model_resolved, these are system-actor audit kinds
+	// with NO dedicated Notifier method — they render data-drivenly through
+	// this set (and renderActivityLine below), so the deploy dispatch, the
+	// settled outcome, and any rollback sub-action surface on the living
+	// anchor / status comment timeline without per-kind Notifier code.
+	"deployment_dispatched":         {},
+	"deployment_outcome_recorded":   {},
+	"deployment_rollback_initiated": {},
+	"deployment_rollback_completed": {},
+	// Acceptance stage evidence trail (E31.3 / #1531, ADR-049). Like the
+	// deploy governance kinds above, these are system-actor audit kinds with
+	// NO dedicated Notifier method — they render data-drivenly through this
+	// set (and renderActivityLine below), so the acceptance dispatch, the
+	// recorded outcome, and the triage disposition surface on the living
+	// anchor / status comment timeline without per-kind Notifier code. The
+	// E31.6 outcome handler and E31.8 triage are the (future) writers.
+	"acceptance_dispatched":       {},
+	"acceptance_outcome_recorded": {},
+	"acceptance_triage_decided":   {},
+	// Decision-class gate + fix-up kinds (E42.6 / #1789). Like the deploy /
+	// acceptance kinds above, these are user/system-actor audit kinds with NO
+	// dedicated Notifier method — they render data-drivenly through this set
+	// (and renderActivityLine below), surfacing the operator's audited gate
+	// decision (with its recorded reason). Adding them here is what makes the
+	// anchor-timeline curation (anchor_template.go's selectAnchorTimeline) able
+	// to RETAIN them over informational rows under the row cap: an eventful
+	// run's fix-up pushes, waives, defers, and scope-amendment decisions are no
+	// longer silently dropped by pure-recency selection.
+	"fixup_pushed":            {},
+	"concern_waived":          {},
+	"concern_deferred":        {},
+	"scope_amendment_decided": {},
+}
+
+// actorRenderers supplies the actor-identity render functions
+// renderActivityLine uses, so the shared category switch stays DRY across the
+// two surfaces that render the same timeline: the sticky status comment (the
+// default @-mention identities) and the living anchor (backtick code spans, no
+// @-mention — so a system/app actor can never ping an unrelated GitHub user,
+// #751/#755/#1788). `actor` renders a bare ActorSubject; `approver` renders an
+// approval_submitted row's three-form identity.
+type actorRenderers struct {
+	actor    func(*string) string
+	approver func(*audit.Entry) string
+}
+
+// statusActorRenderers is the default @-mention rendering the sticky status
+// comment uses (behavior unchanged — the status surface keeps its @-mentions).
+var statusActorRenderers = actorRenderers{actor: actorMention, approver: approverMention}
+
+// renderActivityLine returns a user-readable verb-phrase for an
+// audit entry. Falls back to the bare category name + actor when
+// the category has no template — keeps the output stable if the
+// audit vocabulary grows. The actor-identity rendering is supplied by `r` so
+// the anchor can render the same timeline without @-mentions.
+func renderActivityLine(e *audit.Entry, r actorRenderers) string {
+	actor := r.actor(e.ActorSubject)
+	switch e.Category {
+	case "run_dispatched":
+		return "Fishhawk run dispatched"
+	case "plan_generated":
+		return "Plan posted"
+	case "approval_submitted":
+		// Prefer the resolved GitHub login (#751); never @-mention the raw
+		// token subject (#755) — the approver renderer applies the three-form
+		// identity convention (#1053). The anchor passes a no-@ variant.
+		return fmt.Sprintf("%s %s the plan", r.approver(e), approvalDecisionVerb(e.Payload))
+	case "plan_approved_via_reaction":
+		return fmt.Sprintf("%s approved on GitHub (reaction)", actor)
+	case "ci_failure_retry_dispatched":
+		return fmt.Sprintf("CI failed; retry dispatched%s", retryAttemptSuffix(e.Payload))
+	case "ci_retry_exhausted":
+		return "Retry cap reached"
+	case "pr_approved_on_github":
+		return fmt.Sprintf("%s approved on GitHub", actor)
+	case "pr_review_submitted":
+		return fmt.Sprintf("%s left a review", actor)
+	case "pr_merged":
+		return fmt.Sprintf("%s merged the PR", actor)
+	case "pr_closed_without_merge":
+		return fmt.Sprintf("%s closed the PR without merging", actor)
+	case "stage_retried":
+		return "Stage retried"
+	case "slices_integrated":
+		return "Slices integrated"
+	case "slice_integration_conflict":
+		return "Slice integration conflict"
+	case "model_resolved":
+		return renderModelResolvedLine(e.Payload)
+	case "deployment_dispatched":
+		return renderDeployLine("Deploy dispatched", e.Payload)
+	case "deployment_outcome_recorded":
+		return renderDeployOutcomeLine(e.Payload)
+	case "deployment_rollback_initiated":
+		return renderDeployLine("Deploy rollback initiated", e.Payload)
+	case "deployment_rollback_completed":
+		return renderDeployLine("Deploy rollback completed", e.Payload)
+	case "acceptance_dispatched":
+		return renderAcceptanceLine("Acceptance dispatched")
+	case "acceptance_outcome_recorded":
+		return renderAcceptanceOutcomeLine(e.Payload)
+	case "acceptance_triage_decided":
+		return renderAcceptanceTriageLine(e.Payload)
+	case "fixup_pushed":
+		return renderFixupPushedLine(e.Payload)
+	case "concern_waived":
+		return renderConcernWaivedLine(e.Payload)
+	case "concern_deferred":
+		return renderConcernDeferredLine(e.Payload)
+	case "scope_amendment_decided":
+		return renderScopeAmendmentDecidedLine(e.Payload)
+	default:
+		if actor == "" {
+			return e.Category
+		}
+		return fmt.Sprintf("%s · %s", actor, e.Category)
+	}
+}
+
+// actorMention renders an audit actor as a GitHub `@`-mention ONLY when
+// the subject is a syntactically valid GitHub login (validApproverLogin,
+// notifier.go — same package). A non-login subject (e.g. the MCP token
+// subject "brett@local-mcp", or the "anonymous"/"system"/"github-webhook"
+// sentinels) returns "" so it never produces a bogus mention that pings an
+// unrelated GitHub user (#755). Webhook-sourced rows carry real logins and
+// are unaffected.
+func actorMention(actor *string) string {
+	if actor == nil || !validApproverLogin(*actor) {
+		return ""
+	}
+	return "@" + *actor
+}
+
+// approverMention renders the approver for an approval_submitted activity
+// row, preferring the resolved GitHub login the MCP loop threads through
+// (#751, approver_github_login); otherwise the acting subject (the
+// payload's `approver`, falling back to the row's actor_subject) goes
+// through the shared renderApproverIdentity three-form convention
+// (notifier.go, #1053): login mention / operator-agent role + delegation
+// rule / verbatim code span — so a non-login token subject is never
+// `@`-mentioned (#755) yet keeps its identity. Mirrors the plan-status
+// footer exactly.
+func approverMention(e *audit.Entry) string {
+	id := decodeApproverIdentity(e.Payload)
+	if validApproverLogin(id.githubLogin) {
+		return "@" + id.githubLogin
+	}
+	subject := id.approver
+	if subject == "" && e.ActorSubject != nil {
+		subject = *e.ActorSubject
+	}
+	return renderApproverIdentity(subject, id.delegated, true)
+}
+
+// approverIdentity carries the identity fields of an approval_submitted
+// payload that approverMention renders.
+type approverIdentity struct {
+	approver    string
+	githubLogin string
+	delegated   string
+}
+
+// decodeApproverIdentity extracts the acting subject, the resolved
+// GitHub login (#751), and the ADR-040 delegation rule (#1026) from an
+// approval_submitted payload; zero value when absent or unparseable.
+func decodeApproverIdentity(payload json.RawMessage) approverIdentity {
+	if len(payload) == 0 {
+		return approverIdentity{}
+	}
+	var p struct {
+		Approver            string `json:"approver"`
+		ApproverGithubLogin string `json:"approver_github_login"`
+		Delegated           string `json:"delegated"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return approverIdentity{}
+	}
+	return approverIdentity{
+		approver:    p.Approver,
+		githubLogin: p.ApproverGithubLogin,
+		delegated:   p.Delegated,
+	}
+}
+
+func approvalDecisionVerb(payload json.RawMessage) string {
+	if len(payload) == 0 {
+		return "acted on"
+	}
+	var p struct {
+		Decision string `json:"decision"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return "acted on"
+	}
+	switch p.Decision {
+	case "approve":
+		return "approved"
+	case "reject":
+		return "rejected"
+	}
+	return "acted on"
+}
+
+// renderModelResolvedLine renders a model_resolved activity row (#1013):
+// "Implement model resolved: `<model>` (source: <rung>)". An empty model is
+// the deliberate default spawn — rendered as "(adapter default)" so the
+// timeline reads honestly rather than showing an empty code span. Falls back
+// to a bare verb on an unparseable payload.
+func renderModelResolvedLine(payload json.RawMessage) string {
+	model, source := decodeModelResolved(payload)
+	if model == "" {
+		return "Implement model resolved: adapter default"
+	}
+	if source == "" {
+		return fmt.Sprintf("Implement model resolved: `%s`", model)
+	}
+	return fmt.Sprintf("Implement model resolved: `%s` (source: %s)", model, source)
+}
+
+// decodeModelResolved reads the {model, model_source} payload the approval
+// gate stamps on a model_resolved entry (ResolvedModel's json tags). Returns
+// ("", "") on any decode failure.
+func decodeModelResolved(payload json.RawMessage) (model, source string) {
+	if len(payload) == 0 {
+		return "", ""
+	}
+	var p struct {
+		Model       string `json:"model"`
+		ModelSource string `json:"model_source"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return "", ""
+	}
+	return p.Model, p.ModelSource
+}
+
+// renderDeployLine renders a deploy activity row (E23.5 / #1385) as a verb
+// phrase with the target environment appended when the payload carries one,
+// e.g. "Deploy dispatched to `production`". Used for the dispatch + rollback
+// categories; the settled-outcome category has its own renderer.
+func renderDeployLine(verb string, payload json.RawMessage) string {
+	if env, _ := decodeDeployActivity(payload); env != "" {
+		return fmt.Sprintf("%s to `%s`", verb, env)
+	}
+	return verb
+}
+
+// renderDeployOutcomeLine renders a deployment_outcome_recorded row with both
+// the environment and the settled outcome, e.g. "Deployed to `production` —
+// succeeded". Falls back gracefully when either field is absent.
+func renderDeployOutcomeLine(payload json.RawMessage) string {
+	env, outcome := decodeDeployActivity(payload)
+	switch {
+	case env != "" && outcome != "":
+		return fmt.Sprintf("Deployed to `%s` — %s", env, outcome)
+	case env != "":
+		return fmt.Sprintf("Deployed to `%s`", env)
+	case outcome != "":
+		return fmt.Sprintf("Deploy outcome recorded — %s", outcome)
+	}
+	return "Deploy outcome recorded"
+}
+
+// decodeDeployActivity reads the {environment, outcome} fields a deploy audit
+// payload carries (the handleShipDeployment payload tags). Returns ("", "")
+// on any decode failure so the activity line degrades to its bare verb.
+func decodeDeployActivity(payload json.RawMessage) (environment, outcome string) {
+	if len(payload) == 0 {
+		return "", ""
+	}
+	var p struct {
+		Environment string `json:"environment"`
+		Outcome     string `json:"outcome"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return "", ""
+	}
+	return p.Environment, p.Outcome
+}
+
+// renderAcceptanceLine renders a bare acceptance activity verb (E31.3 /
+// #1531). The dispatch row carries no enrichable payload fields — unlike the
+// deploy dispatch's environment — so it renders as the verb alone; the helper
+// exists for symmetry with the outcome/triage renderers and as a stable place
+// to enrich later.
+func renderAcceptanceLine(verb string) string {
+	return verb
+}
+
+// renderAcceptanceOutcomeLine renders an acceptance_outcome_recorded row with
+// the settled outcome and the per-criterion pass tally, e.g. "Acceptance
+// recorded — accepted (3/4 criteria passed)". Degrades field-by-field like
+// renderDeployOutcomeLine: a missing outcome or an absent/zero criteria total
+// drops the corresponding clause, and an empty/undecodable payload degrades to
+// the bare verb.
+func renderAcceptanceOutcomeLine(payload json.RawMessage) string {
+	a := decodeAcceptanceActivity(payload)
+	switch {
+	case a.outcome != "" && a.criteriaTotal > 0:
+		return fmt.Sprintf("Acceptance recorded — %s (%d/%d criteria passed)", a.outcome, a.criteriaPassed, a.criteriaTotal)
+	case a.outcome != "":
+		return fmt.Sprintf("Acceptance recorded — %s", a.outcome)
+	case a.criteriaTotal > 0:
+		return fmt.Sprintf("Acceptance recorded — %d/%d criteria passed", a.criteriaPassed, a.criteriaTotal)
+	}
+	return "Acceptance recorded"
+}
+
+// renderAcceptanceTriageLine renders an acceptance_triage_decided row with the
+// finding class and its disposition, e.g. "Acceptance triage — class-3:
+// waived". Degrades field-by-field: a missing class or disposition drops that
+// clause, and an empty/undecodable payload degrades to the bare verb.
+func renderAcceptanceTriageLine(payload json.RawMessage) string {
+	a := decodeAcceptanceActivity(payload)
+	switch {
+	case a.class != "" && a.disposition != "":
+		return fmt.Sprintf("Acceptance triage — class-%s: %s", a.class, a.disposition)
+	case a.disposition != "":
+		return fmt.Sprintf("Acceptance triage — %s", a.disposition)
+	case a.class != "":
+		return fmt.Sprintf("Acceptance triage — class-%s", a.class)
+	}
+	return "Acceptance triage"
+}
+
+// acceptanceActivity carries the fields an acceptance audit payload may
+// contribute to a rendered activity line.
+type acceptanceActivity struct {
+	outcome        string
+	criteriaPassed int
+	criteriaTotal  int
+	class          string
+	disposition    string
+}
+
+// decodeAcceptanceActivity reads the {outcome, criteria_passed, criteria_total,
+// class, disposition} fields an acceptance audit payload carries — the E31.6
+// outcome / E31.8 triage payload tags, which these tags DEFINE the contract
+// those (future) handlers write to. Returns the zero value on any decode
+// failure so every acceptance activity line degrades to its bare verb.
+func decodeAcceptanceActivity(payload json.RawMessage) acceptanceActivity {
+	if len(payload) == 0 {
+		return acceptanceActivity{}
+	}
+	var p struct {
+		Outcome        string `json:"outcome"`
+		CriteriaPassed int    `json:"criteria_passed"`
+		CriteriaTotal  int    `json:"criteria_total"`
+		Class          string `json:"class"`
+		Disposition    string `json:"disposition"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return acceptanceActivity{}
+	}
+	return acceptanceActivity{
+		outcome:        p.Outcome,
+		criteriaPassed: p.CriteriaPassed,
+		criteriaTotal:  p.CriteriaTotal,
+		class:          p.Class,
+		disposition:    p.Disposition,
+	}
+}
+
+// renderFixupPushedLine renders a fixup_pushed activity row (E42.6 / #1789):
+// "Fix-up pushed (N files changed)". Reuses decodeFixupPush + the plural
+// helper (pr_status_template.go). An absent / zero files_changed_count drops
+// the parenthetical count and degrades to the bare verb.
+func renderFixupPushedLine(payload json.RawMessage) string {
+	n := decodeFixupPush(payload).filesChanged
+	if n <= 0 {
+		return "Fix-up pushed"
+	}
+	return fmt.Sprintf("Fix-up pushed (%d file%s changed)", n, plural(n))
+}
+
+// renderConcernWaivedLine renders a concern_waived activity row (E42.6 /
+// #1789): "Concern waived (high correctness): <reason>". Surfaces the
+// operator's audited reason (oneLine-capped so a long rationale stays one
+// row). Degrades field-by-field: an absent severity/category drops the tag,
+// an absent reason drops the reason clause, and an empty/undecodable payload
+// degrades to the bare verb.
+func renderConcernWaivedLine(payload json.RawMessage) string {
+	c := decodeConcernResolution(payload)
+	verb := "Concern waived"
+	if tag := severityCategoryTag(c.severity, c.category); tag != "" {
+		verb += " " + tag
+	}
+	if c.reason != "" {
+		return fmt.Sprintf("%s: %s", verb, oneLine(c.reason))
+	}
+	return verb
+}
+
+// renderConcernDeferredLine renders a concern_deferred activity row (E42.6 /
+// #1789): "Concern deferred to #123: <reason>". Degrades field-by-field: an
+// absent issue_number drops the "to #N" clause, an absent reason drops the
+// reason clause, and an empty/undecodable payload degrades to the bare verb.
+func renderConcernDeferredLine(payload json.RawMessage) string {
+	c := decodeConcernResolution(payload)
+	verb := "Concern deferred"
+	if c.issueNumber > 0 {
+		verb = fmt.Sprintf("Concern deferred to #%d", c.issueNumber)
+	}
+	if c.reason != "" {
+		return fmt.Sprintf("%s: %s", verb, oneLine(c.reason))
+	}
+	return verb
+}
+
+// renderScopeAmendmentDecidedLine renders a scope_amendment_decided row
+// (E42.6 / #1789): "Scope amendment approved: <reason>" / "Scope amendment
+// rejected: <reason>". Branches on the payload decision ("approve" / "deny",
+// the request verbs server/scope_amendment.go stamps); an unrecognized or
+// absent decision degrades to the neutral verb, and an absent reason drops
+// the reason clause.
+func renderScopeAmendmentDecidedLine(payload json.RawMessage) string {
+	d := decodeScopeAmendmentDecision(payload)
+	verb := "Scope amendment decided"
+	switch d.decision {
+	case "approve":
+		verb = "Scope amendment approved"
+	case "deny":
+		verb = "Scope amendment rejected"
+	}
+	if d.reason != "" {
+		return fmt.Sprintf("%s: %s", verb, oneLine(d.reason))
+	}
+	return verb
+}
+
+// concernResolution carries the fields a concern_waived / concern_deferred
+// audit payload (server/waive.go, server/defer_concern.go) contributes to its
+// rendered activity line (#1789).
+type concernResolution struct {
+	reason      string
+	severity    string
+	category    string
+	issueNumber int
+}
+
+// decodeConcernResolution reads {reason, severity, category, issue_number} out
+// of a concern_waived / concern_deferred payload. Returns the zero value on
+// any decode failure so the line degrades to its bare verb. issue_number is
+// present only on concern_deferred.
+func decodeConcernResolution(payload json.RawMessage) concernResolution {
+	if len(payload) == 0 {
+		return concernResolution{}
+	}
+	var p struct {
+		Reason      string `json:"reason"`
+		Severity    string `json:"severity"`
+		Category    string `json:"category"`
+		IssueNumber int    `json:"issue_number"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return concernResolution{}
+	}
+	return concernResolution{reason: p.Reason, severity: p.Severity, category: p.Category, issueNumber: p.IssueNumber}
+}
+
+// severityCategoryTag renders the compact "(high correctness)" tag from a
+// concern's severity + category, degrading to just one when the other is
+// empty and to "" when both are absent.
+func severityCategoryTag(severity, category string) string {
+	switch {
+	case severity != "" && category != "":
+		return fmt.Sprintf("(%s %s)", severity, category)
+	case severity != "":
+		return fmt.Sprintf("(%s)", severity)
+	case category != "":
+		return fmt.Sprintf("(%s)", category)
+	}
+	return ""
+}
+
+// scopeAmendmentDecision carries the fields a scope_amendment_decided payload
+// (server/scope_amendment.go) contributes to its rendered activity line.
+type scopeAmendmentDecision struct {
+	decision string
+	reason   string
+}
+
+// decodeScopeAmendmentDecision reads {decision, reason} out of a
+// scope_amendment_decided payload. Returns the zero value on any decode
+// failure so the line degrades to its neutral verb.
+func decodeScopeAmendmentDecision(payload json.RawMessage) scopeAmendmentDecision {
+	if len(payload) == 0 {
+		return scopeAmendmentDecision{}
+	}
+	var p struct {
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return scopeAmendmentDecision{}
+	}
+	return scopeAmendmentDecision{decision: p.Decision, reason: p.Reason}
+}
+
+func retryAttemptSuffix(payload json.RawMessage) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	var p struct {
+		RetryAttempt int `json:"retry_attempt"`
+		MaxRetries   int `json:"max_retries"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return ""
+	}
+	if p.RetryAttempt <= 0 {
+		return ""
+	}
+	if p.MaxRetries > 0 {
+		return fmt.Sprintf(" (attempt %d/%d)", p.RetryAttempt, p.MaxRetries)
+	}
+	return fmt.Sprintf(" (attempt %d)", p.RetryAttempt)
+}
+
+// stageStateIcon maps a stage state to its glyph. Closed set: a
+// future state machine extension must add its icon here or land as
+// the fallback question mark.
+func stageStateIcon(s run.StageState) string {
+	switch s {
+	case run.StageStatePending:
+		return "⏳"
+	case run.StageStateDispatched:
+		return "🚀"
+	case run.StageStateRunning:
+		return "🔄"
+	case run.StageStateAwaitingApproval:
+		return "👋"
+	case run.StageStateSucceeded:
+		return "✅"
+	case run.StageStateFailed:
+		return "❌"
+	case run.StageStateCancelled:
+		return "🚫"
+	}
+	return "❓"
+}
+
+// runStateIcon mirrors stageStateIcon for run-level state. Runs
+// don't have `dispatched` / `awaiting_approval` (those are stage-
+// only) so the set is narrower.
+func runStateIcon(s run.State) string {
+	switch s {
+	case run.StatePending:
+		return "⏳"
+	case run.StateRunning:
+		return "🔄"
+	case run.StateSucceeded:
+		return "✅"
+	case run.StateFailed:
+		return "❌"
+	case run.StateCancelled:
+		return "🚫"
+	}
+	return "❓"
+}
+
+// relativeAge returns a short "Xm ago" / "Xh ago" / "Xd ago" /
+// absolute-date string. The reference point `now` lets callers
+// pass deterministic clocks under test.
+func relativeAge(ts, now time.Time) string {
+	d := now.Sub(ts)
+	switch {
+	case d < 0:
+		// Clock skew or pre-set timestamp. Render as "just now"
+		// rather than "in 3m" — the comment is about the past.
+		return "just now"
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 7*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
+	return ts.Format("Jan 2")
+}
+
+// shortID lives in notifier.go; reused here for the comment header.

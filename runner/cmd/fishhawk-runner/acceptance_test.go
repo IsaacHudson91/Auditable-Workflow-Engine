@@ -1,0 +1,1569 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kuhlman-labs/fishhawk/runner/internal/acceptenv"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
+)
+
+// --- captureAcceptanceVerdict -------------------------------------------
+
+// absentPath returns a path in a fresh temp dir that does not exist — used as
+// the never-present keyed or legacy argument in the capture tests.
+func absentPath(t *testing.T, name string) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), name)
+}
+
+func TestCaptureAcceptanceVerdict_StructuredOutputPreferred(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "verdict.json")
+	mustWrite(t, path, `{"verdict":"failed","failure_mode":"error"}`)
+	res := agent.Result{StructuredOutput: []byte(`{"verdict":"passed"}`)}
+
+	got, err := captureAcceptanceVerdict(res, path, absentPath(t, "legacy.json"), nil)
+	if err != nil {
+		t.Fatalf("captureAcceptanceVerdict: %v", err)
+	}
+	if string(got) != `{"verdict":"passed"}` {
+		t.Errorf("StructuredOutput must win when both transports exist, got %s", got)
+	}
+}
+
+func TestCaptureAcceptanceVerdict_FileFallback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "verdict.json")
+	mustWrite(t, path, `{"verdict":"passed"}`)
+
+	got, err := captureAcceptanceVerdict(agent.Result{}, path, absentPath(t, "legacy.json"), nil)
+	if err != nil {
+		t.Fatalf("captureAcceptanceVerdict: %v", err)
+	}
+	if string(got) != `{"verdict":"passed"}` {
+		t.Errorf("keyed file fallback bytes = %s", got)
+	}
+}
+
+// TestCaptureAcceptanceVerdict_LegacyFallback covers binding condition 1 /
+// condition 3: when the run/stage-keyed path is ABSENT and the LEGACY fixed path
+// is present (the path today's acceptance prompt actually names), the verdict is
+// read from the legacy path AND an acceptance_verdict_legacy_path deprecation
+// event is emitted via warn.
+func TestCaptureAcceptanceVerdict_LegacyFallback(t *testing.T) {
+	legacy := filepath.Join(t.TempDir(), "legacy.json")
+	mustWrite(t, legacy, `{"verdict":"passed"}`)
+	var warned []string
+	got, err := captureAcceptanceVerdict(agent.Result{}, absentPath(t, "keyed.json"), legacy,
+		func(event, _ string) { warned = append(warned, event) })
+	if err != nil {
+		t.Fatalf("captureAcceptanceVerdict: %v", err)
+	}
+	if string(got) != `{"verdict":"passed"}` {
+		t.Errorf("legacy file fallback bytes = %s", got)
+	}
+	found := false
+	for _, e := range warned {
+		if e == "acceptance_verdict_legacy_path" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected acceptance_verdict_legacy_path deprecation event, got %v", warned)
+	}
+}
+
+func TestCaptureAcceptanceVerdict_MissingBoth(t *testing.T) {
+	_, err := captureAcceptanceVerdict(agent.Result{}, absentPath(t, "keyed.json"), absentPath(t, "legacy.json"), nil)
+	if !errors.Is(err, errAcceptanceVerdictMissing) {
+		t.Fatalf("err = %v, want errAcceptanceVerdictMissing", err)
+	}
+}
+
+func TestCaptureAcceptanceVerdict_EmptyFileIsMissing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.json")
+	mustWrite(t, path, "")
+	_, err := captureAcceptanceVerdict(agent.Result{}, path, absentPath(t, "legacy.json"), nil)
+	if !errors.Is(err, errAcceptanceVerdictMissing) {
+		t.Fatalf("err = %v, want errAcceptanceVerdictMissing", err)
+	}
+}
+
+// TestCaptureAcceptanceVerdict_ReadErrorNotMissing covers the
+// non-os.IsNotExist read-error branch (#1535 fix-up): a keyed path that exists
+// but cannot be read as a file (here a directory, EISDIR) must return the
+// distinct wrapped "fallback read" error rather than errAcceptanceVerdictMissing,
+// so a genuine read fault is not misattributed to a missing verdict.
+func TestCaptureAcceptanceVerdict_ReadErrorNotMissing(t *testing.T) {
+	dir := t.TempDir() // a directory: os.ReadFile fails with a non-not-exist error
+	_, err := captureAcceptanceVerdict(agent.Result{}, dir, absentPath(t, "legacy.json"), nil)
+	if err == nil {
+		t.Fatal("expected a read error when the keyed path is a directory")
+	}
+	if errors.Is(err, errAcceptanceVerdictMissing) {
+		t.Errorf("a non-not-exist read error must NOT be errAcceptanceVerdictMissing, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "acceptance verdict fallback read") {
+		t.Errorf("err = %v, want the wrapped fallback-read error", err)
+	}
+}
+
+// --- validateAcceptanceVerdict -------------------------------------------
+
+func TestValidateAcceptanceVerdict_Table(t *testing.T) {
+	served := []string{"AC1", "AC2"}
+	cases := []struct {
+		name    string
+		raw     string
+		served  []string
+		wantErr string // substring; "" = valid
+	}{
+		{
+			name:   "valid passed with criteria",
+			raw:    `{"verdict":"passed","criteria":[{"id":"AC1","result":"passed","observed":"ok","expected":"ok","steps_taken":"GET /","expectation_basis":"criterion text","repro_handle":"curl /"}],"target_url":"http://localhost:8080","evidence_hashes":["abc"]}`,
+			served: served,
+		},
+		{
+			name:   "valid failed with failure_mode",
+			raw:    `{"verdict":"failed","failure_mode":"assertion_fail","criteria":[{"id":"AC2","result":"failed"}]}`,
+			served: served,
+		},
+		{
+			name:   "valid skipped result",
+			raw:    `{"verdict":"passed","criteria":[{"id":"AC1","result":"skipped"}]}`,
+			served: served,
+		},
+		{
+			name:   "empty served set skips membership check",
+			raw:    `{"verdict":"passed","criteria":[{"id":"anything","result":"passed"}]}`,
+			served: nil,
+		},
+		{
+			name:    "verdict missing",
+			raw:     `{"criteria":[{"id":"AC1","result":"passed"}]}`,
+			served:  served,
+			wantErr: "verdict is required",
+		},
+		{
+			name:    "bad verdict value",
+			raw:     `{"verdict":"maybe"}`,
+			served:  served,
+			wantErr: "verdict must be passed or failed",
+		},
+		{
+			name:    "failed without failure_mode",
+			raw:     `{"verdict":"failed"}`,
+			served:  served,
+			wantErr: "failure_mode is required",
+		},
+		{
+			name:    "bad failure_mode value",
+			raw:     `{"verdict":"failed","failure_mode":"panic"}`,
+			served:  served,
+			wantErr: "failure_mode must be error or assertion_fail",
+		},
+		{
+			name:    "failure_mode forbidden on passed",
+			raw:     `{"verdict":"passed","failure_mode":"error"}`,
+			served:  served,
+			wantErr: "failure_mode must be omitted",
+		},
+		{
+			name:    "criterion id missing",
+			raw:     `{"verdict":"passed","criteria":[{"result":"passed"}]}`,
+			served:  served,
+			wantErr: "criteria[0].id is required",
+		},
+		{
+			name:    "bad result value",
+			raw:     `{"verdict":"passed","criteria":[{"id":"AC1","result":"meh"}]}`,
+			served:  served,
+			wantErr: "criteria[0].result must be passed/failed/skipped",
+		},
+		{
+			name:    "criterion id not in served set",
+			raw:     `{"verdict":"passed","criteria":[{"id":"AC9","result":"passed"}]}`,
+			served:  served,
+			wantErr: "not in the served acceptance_criteria_ids set",
+		},
+		{
+			// a1 (#1567): a declared top-level notes overflow validates.
+			name:   "top-level notes validates",
+			raw:    `{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}],"notes":"instance came up slowly but passed"}`,
+			served: served,
+		},
+		{
+			// a2 (#1567): an UNdeclared top-level field still fails closed
+			// (the fail-closed direction is preserved — only notes is tolerated).
+			name:    "undeclared top-level field still fails closed",
+			raw:     `{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}],"summary":"extra prose"}`,
+			served:  served,
+			wantErr: "could not be decoded",
+		},
+		{
+			name:    "unknown field rejected (backend DisallowUnknownFields mirror)",
+			raw:     `{"verdict":"passed","bogus":true}`,
+			served:  served,
+			wantErr: "could not be decoded",
+		},
+		{
+			name:    "trailing object rejected",
+			raw:     `{"verdict":"passed"}{"verdict":"failed"}`,
+			served:  served,
+			wantErr: "single JSON object",
+		},
+		{
+			name:    "non-http target_url",
+			raw:     `{"verdict":"passed","target_url":"ftp://x"}`,
+			served:  served,
+			wantErr: "target_url must be an http(s) URL",
+		},
+		{
+			// Condition #1: a near-miss scheme a HasPrefix("http") check
+			// would wrongly admit must fail closed.
+			name:    "httpx target_url fails closed",
+			raw:     `{"verdict":"passed","target_url":"httpx://host"}`,
+			served:  served,
+			wantErr: "target_url must be an http(s) URL",
+		},
+		{
+			// Condition #1: another near-miss scheme (http+unix://).
+			name:    "http+unix target_url fails closed",
+			raw:     `{"verdict":"passed","target_url":"http+unix://host"}`,
+			served:  served,
+			wantErr: "target_url must be an http(s) URL",
+		},
+		{
+			// Lossy evidence_hashes: an object-map value that is not a
+			// string fails closed (no coercion).
+			name:    "evidence_hashes map with non-string value fails closed",
+			raw:     `{"verdict":"passed","evidence_hashes":{"a":123}}`,
+			served:  served,
+			wantErr: "object-map values must all be strings",
+		},
+		{
+			// Lossy evidence_hashes: a nested-object map value fails closed.
+			name:    "evidence_hashes map with nested value fails closed",
+			raw:     `{"verdict":"passed","evidence_hashes":{"a":{"b":"c"}}}`,
+			served:  served,
+			wantErr: "object-map values must all be strings",
+		},
+		{
+			// Lossy evidence_hashes: a scalar fails closed.
+			name:    "evidence_hashes scalar fails closed",
+			raw:     `{"verdict":"passed","evidence_hashes":"sha256:abc"}`,
+			served:  served,
+			wantErr: "flat array of strings or a string-valued object map",
+		},
+		{
+			// #1574-class criteria: an object key that conflicts with the
+			// element's explicit non-empty id fails closed.
+			name:    "criteria object key id conflict fails closed",
+			raw:     `{"verdict":"passed","criteria":{"AC1":{"id":"AC2","result":"passed"}}}`,
+			served:  served,
+			wantErr: "conflicts with element id",
+		},
+		{
+			// #1574-class criteria: a keyed value that is not an object fails
+			// closed (lossy coercion refused).
+			name:    "criteria object non-object value fails closed",
+			raw:     `{"verdict":"passed","criteria":{"AC1":"passed"}}`,
+			served:  served,
+			wantErr: "must be an object",
+		},
+		{
+			// An unknown field INSIDE a criteria element still fails closed after
+			// the RawMessage field-type change (the array path re-applies
+			// DisallowUnknownFields the top-level decoder no longer descends into).
+			name:    "criteria element unknown field fails closed",
+			raw:     `{"verdict":"passed","criteria":[{"id":"AC1","result":"passed","bogus":true}]}`,
+			served:  served,
+			wantErr: "unknown field",
+		},
+		{
+			// A scalar criteria fails closed.
+			name:    "criteria scalar fails closed",
+			raw:     `{"verdict":"passed","criteria":"nope"}`,
+			served:  served,
+			wantErr: "flat array or an object keyed by criterion id",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := validateAcceptanceVerdict([]byte(tc.raw), tc.served, nil)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("want valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestValidateAcceptanceVerdict_Coercions covers the two lossless #1574-class
+// coercions: a string-valued object-map evidence_hashes collapses to a sorted
+// []string, and a schemeless target_url gains an http:// prefix — each emits a
+// warning through the warn seam and rewrites the returned bytes to the
+// normalized shape.
+func TestValidateAcceptanceVerdict_Coercions(t *testing.T) {
+	t.Run("object-map evidence_hashes coerces to sorted slice", func(t *testing.T) {
+		var events []string
+		raw := `{"verdict":"passed","evidence_hashes":{"log":"sha256:cc","shot":"sha256:aa","trace":"sha256:bb"}}`
+		out, err := validateAcceptanceVerdict([]byte(raw), nil, func(event, _ string) {
+			events = append(events, event)
+		})
+		if err != nil {
+			t.Fatalf("want valid, got %v", err)
+		}
+		var got acceptanceVerdict
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("normalized bytes do not decode: %v", err)
+		}
+		var hashes []string
+		if err := json.Unmarshal(got.EvidenceHashes, &hashes); err != nil {
+			t.Fatalf("evidence_hashes not an array after coercion: %s (%v)", got.EvidenceHashes, err)
+		}
+		want := []string{"sha256:aa", "sha256:bb", "sha256:cc"}
+		if !reflect.DeepEqual(hashes, want) {
+			t.Errorf("coerced evidence_hashes = %v, want sorted %v", hashes, want)
+		}
+		if !slices.Contains(events, "acceptance_verdict_evidence_hashes_coerced") {
+			t.Errorf("missing evidence_hashes coercion warning, events = %v", events)
+		}
+		// The coerced bytes re-validate cleanly (idempotent — the backend twin
+		// will re-run the same validate on ship).
+		if _, err := validateAcceptanceVerdict(out, nil, nil); err != nil {
+			t.Errorf("normalized verdict fails re-validation: %v", err)
+		}
+	})
+
+	t.Run("schemeless target_url coerces to http://", func(t *testing.T) {
+		var events []string
+		raw := `{"verdict":"passed","target_url":"localhost:8090"}`
+		out, err := validateAcceptanceVerdict([]byte(raw), nil, func(event, _ string) {
+			events = append(events, event)
+		})
+		if err != nil {
+			t.Fatalf("want valid, got %v", err)
+		}
+		var got acceptanceVerdict
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("normalized bytes do not decode: %v", err)
+		}
+		if got.TargetURL != "http://localhost:8090" {
+			t.Errorf("coerced target_url = %q, want http://localhost:8090", got.TargetURL)
+		}
+		if !slices.Contains(events, "acceptance_verdict_target_url_coerced") {
+			t.Errorf("missing target_url coercion warning, events = %v", events)
+		}
+	})
+
+	t.Run("object-keyed criteria coerces to sorted flat array", func(t *testing.T) {
+		var events []string
+		// Keys deliberately out of sorted order (AC2 before AC1) so the sort is
+		// observable; both keys are in the served set.
+		raw := `{"verdict":"passed","criteria":{"AC2":{"result":"passed"},"AC1":{"result":"skipped"}}}`
+		out, err := validateAcceptanceVerdict([]byte(raw), []string{"AC1", "AC2"}, func(event, _ string) {
+			events = append(events, event)
+		})
+		if err != nil {
+			t.Fatalf("want valid, got %v", err)
+		}
+		var got acceptanceVerdict
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("normalized bytes do not decode: %v", err)
+		}
+		var crits []acceptanceCriterionResult
+		if err := json.Unmarshal(got.Criteria, &crits); err != nil {
+			t.Fatalf("criteria not a flat array after coercion: %s (%v)", got.Criteria, err)
+		}
+		want := []acceptanceCriterionResult{{ID: "AC1", Result: "skipped"}, {ID: "AC2", Result: "passed"}}
+		if !reflect.DeepEqual(crits, want) {
+			t.Errorf("coerced criteria = %+v, want sorted-by-id %+v", crits, want)
+		}
+		if !slices.Contains(events, "acceptance_verdict_criteria_coerced") {
+			t.Errorf("missing criteria coercion warning, events = %v", events)
+		}
+		// The coerced bytes re-validate cleanly (the backend twin re-runs on ship).
+		if _, err := validateAcceptanceVerdict(out, []string{"AC1", "AC2"}, nil); err != nil {
+			t.Errorf("normalized verdict fails re-validation: %v", err)
+		}
+	})
+
+	t.Run("flat-array criteria passes through unchanged", func(t *testing.T) {
+		var events []string
+		raw := `{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}]}`
+		out, err := validateAcceptanceVerdict([]byte(raw), []string{"AC1"}, func(event, _ string) {
+			events = append(events, event)
+		})
+		if err != nil {
+			t.Fatalf("want valid, got %v", err)
+		}
+		// No coercion → the original bytes are returned unchanged.
+		if string(out) != raw {
+			t.Errorf("flat-array criteria must return bytes unchanged:\n got %s\nwant %s", out, raw)
+		}
+		if len(events) != 0 {
+			t.Errorf("no coercion expected, got events %v", events)
+		}
+	})
+
+	t.Run("https target_url passes through with no coercion warning", func(t *testing.T) {
+		var events []string
+		raw := `{"verdict":"passed","target_url":"https://preview.example.test"}`
+		out, err := validateAcceptanceVerdict([]byte(raw), nil, func(event, _ string) {
+			events = append(events, event)
+		})
+		if err != nil {
+			t.Fatalf("want valid, got %v", err)
+		}
+		// No coercion → the original bytes are returned unchanged.
+		if string(out) != raw {
+			t.Errorf("non-coerced verdict bytes changed:\n got %s\nwant %s", out, raw)
+		}
+		if len(events) != 0 {
+			t.Errorf("no coercion expected, got events %v", events)
+		}
+	})
+}
+
+// TestAcceptanceVerdictSchema_NoDialectOrVendorKeys pins the strict-CLI
+// compatibility of the hand-authored verdict schema (#1741 acceptance-side
+// sibling): claude CLI 2.1.205's strict --json-schema validator resolves a
+// "$schema" dialect URI (and hard-rejects unknown x-* keywords), so neither
+// may appear anywhere in the constant. The plan path gets this from its
+// derivation strip; this constant must hold the invariant by hand.
+func TestAcceptanceVerdictSchema_NoDialectOrVendorKeys(t *testing.T) {
+	var tree any
+	if err := json.Unmarshal([]byte(acceptanceVerdictJSONSchema), &tree); err != nil {
+		t.Fatalf("acceptanceVerdictJSONSchema does not parse: %v", err)
+	}
+	var walk func(node any)
+	walk = func(node any) {
+		switch n := node.(type) {
+		case map[string]any:
+			for k, v := range n {
+				if k == "$schema" || k == "$id" || strings.HasPrefix(k, "x-") {
+					t.Errorf("verdict schema contains strict-CLI-rejected key %q (claude 2.1.205 --json-schema, #1741)", k)
+				}
+				walk(v)
+			}
+		case []any:
+			for _, v := range n {
+				walk(v)
+			}
+		}
+	}
+	walk(tree)
+}
+
+// TestAcceptanceVerdictSchema_LockstepWithValidator guards the
+// three-way shape lockstep (JSON schema ↔ runner validator ↔ backend
+// acceptanceBody): the schema must parse, its enums/required must match
+// the rules validateAcceptanceVerdict enforces, and a maximal verdict
+// exercising EVERY schema property must be validator-accepted — the
+// backend validator mirrors the same rules
+// (backend/internal/server/acceptance.go), so a drift in any copy
+// surfaces here or in the backend's acceptance round-trip tests.
+func TestAcceptanceVerdictSchema_LockstepWithValidator(t *testing.T) {
+	var schema struct {
+		Type                 string                     `json:"type"`
+		AdditionalProperties bool                       `json:"additionalProperties"`
+		Required             []string                   `json:"required"`
+		Properties           map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal([]byte(acceptanceVerdictJSONSchema), &schema); err != nil {
+		t.Fatalf("acceptanceVerdictJSONSchema does not parse: %v", err)
+	}
+	if schema.AdditionalProperties {
+		t.Error("schema must set additionalProperties:false (backend uses DisallowUnknownFields)")
+	}
+	if len(schema.Required) != 1 || schema.Required[0] != "verdict" {
+		t.Errorf("schema required = %v, want [verdict] (the backend's only required field)", schema.Required)
+	}
+	wantProps := []string{"verdict", "failure_mode", "criteria", "target_url", "evidence_hashes", "notes"}
+	if len(schema.Properties) != len(wantProps) {
+		t.Errorf("schema has %d properties, want %d (%v)", len(schema.Properties), len(wantProps), wantProps)
+	}
+	for _, p := range wantProps {
+		if _, ok := schema.Properties[p]; !ok {
+			t.Errorf("schema missing property %q", p)
+		}
+	}
+	var verdictProp struct {
+		Enum []string `json:"enum"`
+	}
+	if err := json.Unmarshal(schema.Properties["verdict"], &verdictProp); err != nil ||
+		len(verdictProp.Enum) != 2 || verdictProp.Enum[0] != "passed" || verdictProp.Enum[1] != "failed" {
+		t.Errorf("verdict enum = %v (err %v), want [passed failed]", verdictProp.Enum, err)
+	}
+	var fmProp struct {
+		Enum []string `json:"enum"`
+	}
+	if err := json.Unmarshal(schema.Properties["failure_mode"], &fmProp); err != nil ||
+		len(fmProp.Enum) != 2 || fmProp.Enum[0] != "error" || fmProp.Enum[1] != "assertion_fail" {
+		t.Errorf("failure_mode enum = %v (err %v), want [error assertion_fail]", fmProp.Enum, err)
+	}
+	var critProp struct {
+		Items struct {
+			AdditionalProperties bool                       `json:"additionalProperties"`
+			Required             []string                   `json:"required"`
+			Properties           map[string]json.RawMessage `json:"properties"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(schema.Properties["criteria"], &critProp); err != nil {
+		t.Fatalf("criteria property does not parse: %v", err)
+	}
+	wantCritProps := []string{"id", "result", "observed", "expected", "steps_taken", "expectation_basis", "repro_handle"}
+	if len(critProp.Items.Properties) != len(wantCritProps) {
+		t.Errorf("criteria item has %d properties, want %d (%v)",
+			len(critProp.Items.Properties), len(wantCritProps), wantCritProps)
+	}
+	for _, p := range wantCritProps {
+		if _, ok := critProp.Items.Properties[p]; !ok {
+			t.Errorf("criteria item schema missing property %q", p)
+		}
+	}
+	if len(critProp.Items.Required) != 2 || critProp.Items.Required[0] != "id" || critProp.Items.Required[1] != "result" {
+		t.Errorf("criteria item required = %v, want [id result]", critProp.Items.Required)
+	}
+
+	// A maximal verdict exercising every schema property (top-level and
+	// per-criterion) must pass the runner validator.
+	maximal := `{
+		"verdict": "failed",
+		"failure_mode": "assertion_fail",
+		"criteria": [{
+			"id": "AC1",
+			"result": "failed",
+			"observed": "500 on POST /orders",
+			"expected": "201 with an order id",
+			"steps_taken": "POST /orders with a valid cart",
+			"expectation_basis": "criterion AC1 statement",
+			"repro_handle": "curl -X POST http://target/orders -d @cart.json"
+		}],
+		"target_url": "http://target.example.com",
+		"evidence_hashes": ["deadbeef"],
+		"notes": "overall the instance behaved but AC1 regressed"
+	}`
+	if _, err := validateAcceptanceVerdict([]byte(maximal), []string{"AC1"}, nil); err != nil {
+		t.Errorf("maximal schema-shaped verdict rejected by validator: %v", err)
+	}
+}
+
+// --- redaction + evidence event -------------------------------------------
+
+func TestRedactAcceptanceVerdict_RedactsCredential(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("a", 36)
+	raw := []byte(`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed","observed":"token ` + secret + ` echoed"}]}`)
+	red, hits := redactAcceptanceVerdict(raw)
+	if strings.Contains(string(red), secret) {
+		t.Error("credential survived redaction")
+	}
+	if len(hits) == 0 {
+		t.Error("expected at least one redaction hit")
+	}
+}
+
+func TestComposeAcceptanceEvidence_Shape(t *testing.T) {
+	ev := composeAcceptanceEvidence([]byte(`{"verdict":"passed"}`))
+	if ev.Kind != "acceptance_evidence" {
+		t.Errorf("kind = %q", ev.Kind)
+	}
+	var payload struct {
+		Verdict string `json:"verdict"`
+	}
+	if err := json.Unmarshal(ev.Payload, &payload); err != nil || payload.Verdict != "passed" {
+		t.Errorf("payload = %s (err %v)", ev.Payload, err)
+	}
+	if ev.Timestamp.IsZero() {
+		t.Error("timestamp must be set")
+	}
+}
+
+// --- run()-level per-failure-mode tests ------------------------------------
+
+// acceptanceStageSetup wires the common run()-level acceptance harness:
+// a real git repo as --working-dir (so worktree provisioning and the
+// checkout-untouched assertions work), a fakeUploader serving an
+// acceptance prompt with served criteria ids, and an overridden verdict
+// fallback path so tests never touch the real shared /tmp file.
+func acceptanceStageSetup(t *testing.T) (repo string, fu *fakeUploader, runArgs []string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	repo, runGit := compileGateRepo(t)
+	mustWrite(t, filepath.Join(repo, "README.md"), "hello\n")
+	runGit("add", "-A")
+	runGit("commit", "-m", "initial")
+
+	fu = newFakeUploader(t)
+	fu.promptResp = &upload.FetchedPrompt{
+		StageID:               "22222222-3333-4444-5555-666666666666",
+		StageType:             "acceptance",
+		Prompt:                "Validate the running instance against the criteria.",
+		PromptHash:            "deadbeef",
+		AcceptanceCriteriaIDs: []string{"AC1", "AC2"},
+	}
+	withFakeUploader(t, fu)
+
+	// Point the verdict file fallbacks (keyed dir + legacy fixed path) at
+	// per-test temp paths so a stale real /tmp/fishhawk-acceptance.json can
+	// never bleed into a test and the pre-spawn stale-clear never touches
+	// production paths (#1777).
+	origDir := acceptanceVerdictDir
+	acceptanceVerdictDir = t.TempDir()
+	origLegacy := legacyAcceptanceVerdictPath
+	legacyAcceptanceVerdictPath = filepath.Join(t.TempDir(), "fishhawk-acceptance.json")
+	t.Cleanup(func() {
+		acceptanceVerdictDir = origDir
+		legacyAcceptanceVerdictPath = origLegacy
+	})
+
+	runArgs = []string{
+		"--run-id", acceptanceTestRunID,
+		"--backend-url", "https://api.fishhawk.test",
+		"--workflow", "feature_change",
+		"--stage", "acceptance",
+		"--stage-id", acceptanceTestStageID,
+		"--fetch-prompt",
+		"--working-dir", repo,
+		"--upload-trace",
+	}
+	return repo, fu, runArgs
+}
+
+// acceptanceTestRunID / acceptanceTestStageID are the fixed run/stage ids the
+// acceptance run()-level harness dispatches with; the file-fallback tests build
+// the run/stage-keyed verdict path from them (#1777).
+const (
+	acceptanceTestRunID   = "11111111-2222-3333-4444-555555555555"
+	acceptanceTestStageID = "22222222-3333-4444-5555-666666666666"
+)
+
+// acceptanceKeyedVerdictPath is the run/stage-keyed verdict fallback path for the
+// harness's fixed ids — the path the runner reads first (#1777).
+func acceptanceKeyedVerdictPath() string {
+	return acceptanceVerdictPath(acceptanceTestRunID, acceptanceTestStageID)
+}
+
+// TestRun_AcceptanceStage_ProxyStartFailure_FailsClosed: a malformed
+// spec-declared egress host makes egressproxy.Start error; the stage
+// fails category-C with NO agent invocation — the acceptance agent
+// never runs uncontained.
+func TestRun_AcceptanceStage_ProxyStartFailure_FailsClosed(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	fu.promptResp.EgressTargetHosts = []string{"bad/host"}
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0 (never run uncontained)", invoker.callIdx)
+	}
+	if !strings.Contains(stderr.String(), `"reason":"acceptance_egress_proxy"`) ||
+		!strings.Contains(stderr.String(), `"category":"C"`) {
+		t.Errorf("missing category-C acceptance_egress_proxy failure: %s", stderr.String())
+	}
+	if fu.gotAcceptanceArgs != nil {
+		t.Error("ShipAcceptance must not be called on a proxy start failure")
+	}
+}
+
+// TestRun_AcceptanceStage_VerdictMissing_CategoryB: the agent settled OK
+// but produced neither StructuredOutput nor the fallback file — the
+// stage demotes to category-B acceptance_verdict_missing and nothing
+// ships.
+func TestRun_AcceptanceStage_VerdictMissing_CategoryB(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true}})
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"event":"acceptance_verdict_missing"`) {
+		t.Errorf("missing acceptance_verdict_missing event: %s", out)
+	}
+	if !strings.Contains(out, `"category":"B"`) ||
+		!strings.Contains(out, "acceptance_verdict_missing:") {
+		t.Errorf("completion must be category-B with the acceptance_verdict_missing reason: %s", out)
+	}
+	if fu.gotAcceptanceArgs != nil {
+		t.Error("ShipAcceptance must not be called for a missing verdict")
+	}
+}
+
+// TestRun_AcceptanceStage_VerdictInvalid_CategoryB: a structurally
+// invalid verdict (failed without failure_mode) demotes to category-B
+// acceptance_verdict_invalid; the invalid bytes never ship. The full
+// invalid-shape matrix is TestValidateAcceptanceVerdict_Table; this
+// locks the run()-level demotion wiring.
+func TestRun_AcceptanceStage_VerdictInvalid_CategoryB(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(`{"verdict":"failed"}`),
+	}})
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"event":"acceptance_verdict_invalid"`) {
+		t.Errorf("missing acceptance_verdict_invalid event: %s", out)
+	}
+	if !strings.Contains(out, `"category":"B"`) ||
+		!strings.Contains(out, "acceptance_verdict_invalid:") {
+		t.Errorf("completion must be category-B with the acceptance_verdict_invalid reason: %s", out)
+	}
+	if fu.gotAcceptanceArgs != nil {
+		t.Error("ShipAcceptance must not be called for an invalid verdict")
+	}
+}
+
+// TestRun_AcceptanceStage_UnknownCriterionID_CategoryB: a criterion id
+// outside the served acceptance_criteria_ids set fails closed at the
+// runner (join-key validation), category-B.
+func TestRun_AcceptanceStage_UnknownCriterionID_CategoryB(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(`{"verdict":"passed","criteria":[{"id":"AC9","result":"passed"}]}`),
+	}})
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "not in the served acceptance_criteria_ids set") {
+		t.Errorf("missing served-set membership failure: %s", stderr.String())
+	}
+	if fu.gotAcceptanceArgs != nil {
+		t.Error("ShipAcceptance must not be called for an unknown criterion id")
+	}
+}
+
+// TestRun_AcceptanceStage_FailedVerdict_ShipsAndStaysOK is the
+// failed-verdict-is-not-a-runner-failure done-means test: a VALID
+// verdict of failed keeps res.OK true (the validation completed —
+// routing is E31.8's scope), ships the artifact, and exits 0.
+func TestRun_AcceptanceStage_FailedVerdict_ShipsAndStaysOK(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{
+		OK: true,
+		StructuredOutput: []byte(
+			`{"verdict":"failed","failure_mode":"assertion_fail","criteria":[{"id":"AC1","result":"failed","observed":"500","expected":"201"}]}`),
+	}})
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK (a failed verdict is NOT a runner failure):\n%s", got, stderr.String())
+	}
+	if fu.gotAcceptanceArgs == nil {
+		t.Fatal("ShipAcceptance not called for a valid failed verdict")
+	}
+	var shipped acceptanceVerdict
+	if err := json.Unmarshal(fu.gotAcceptanceArgs.Body, &shipped); err != nil {
+		t.Fatalf("shipped body does not decode: %v", err)
+	}
+	if shipped.Verdict != "failed" || shipped.FailureMode != "assertion_fail" {
+		t.Errorf("shipped verdict/failure_mode = %q/%q", shipped.Verdict, shipped.FailureMode)
+	}
+	if !strings.Contains(stderr.String(), `"outcome":"ok"`) {
+		t.Errorf("runner_completed must report ok: %s", stderr.String())
+	}
+}
+
+// TestRun_AcceptanceStage_ShipAcceptanceInvalid_CategoryB: the backend
+// rejecting the verdict shape (400 acceptance_invalid →
+// ErrAcceptanceInvalid) is category-B — the agent's output is bad.
+func TestRun_AcceptanceStage_ShipAcceptanceInvalid_CategoryB(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	fu.acceptanceErr = fmt.Errorf("%w: backend said no", upload.ErrAcceptanceInvalid)
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}]}`),
+	}})
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"reason":"acceptance_upload"`) {
+		t.Errorf("missing acceptance_upload failure event: %s", out)
+	}
+	if !strings.Contains(out, `"category":"B"`) {
+		t.Errorf("ErrAcceptanceInvalid must classify category-B: %s", out)
+	}
+}
+
+// TestRun_AcceptanceStage_ShipInfraError_CategoryC: any other ship
+// failure (network, 5xx-exhausted) is category-C infra.
+func TestRun_AcceptanceStage_ShipInfraError_CategoryC(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	fu.acceptanceErr = errors.New("upload: ship acceptance exhausted retries: 503")
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(`{"verdict":"passed"}`),
+	}})
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"reason":"acceptance_upload"`) ||
+		!strings.Contains(out, `"category":"C"`) {
+		t.Errorf("infra ship failure must classify category-C: %s", out)
+	}
+}
+
+// TestRun_AcceptanceStage_RefusedPassthrough_LoggedAndAbsent: an
+// operator (mis)declaring FISHHAWK_ACCEPTANCE_ENV_GITHUB_TOKEN is
+// REFUSED by acceptenv (the deny set outranks the passthrough), the
+// refusal is logged (acceptance_env_refused), and the var never reaches
+// the invocation BaseEnv.
+func TestRun_AcceptanceStage_RefusedPassthrough_LoggedAndAbsent(t *testing.T) {
+	_, _, args := acceptanceStageSetup(t)
+	t.Setenv("FISHHAWK_ACCEPTANCE_ENV_GITHUB_TOKEN", "ghp_smuggled")
+	invoker := &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(`{"verdict":"passed"}`),
+	}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `"event":"acceptance_env_refused"`) ||
+		!strings.Contains(stderr.String(), `GITHUB_TOKEN`) {
+		t.Errorf("missing acceptance_env_refused log naming GITHUB_TOKEN: %s", stderr.String())
+	}
+	if invoker.gotInv == nil {
+		t.Fatal("invocation not captured")
+	}
+	for _, kv := range invoker.gotInv.BaseEnv {
+		if strings.HasPrefix(kv, "GITHUB_TOKEN=") {
+			t.Errorf("refused passthrough leaked into BaseEnv: %s", kv)
+		}
+	}
+}
+
+// TestRun_AcceptanceStage_FileFallback_Ships is the codex path: no
+// StructuredOutput (the backend ignores Invocation.JSONSchema), the
+// agent wrote the verdict to the contracted fallback file instead — the
+// runner picks it up and ships it.
+func TestRun_AcceptanceStage_FileFallback_Ships(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	invoker := &fakeInvoker{
+		canned: agent.Result{OK: true},
+		onInvoke: func(_ int, _ agent.Invocation) {
+			mustWrite(t, acceptanceKeyedVerdictPath(),
+				`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}]}`)
+		},
+	}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if fu.gotAcceptanceArgs == nil {
+		t.Fatal("ShipAcceptance not called on the file-fallback path")
+	}
+	var shipped acceptanceVerdict
+	if err := json.Unmarshal(fu.gotAcceptanceArgs.Body, &shipped); err != nil || shipped.Verdict != "passed" {
+		t.Errorf("shipped verdict = %+v (err %v)", shipped, err)
+	}
+}
+
+// TestRun_AcceptanceStage_FileFallback_NotesShips is a4 (#1567): the
+// FALLBACK FILE — the transport that bypasses --json-schema entirely, so
+// no schema is in play at all — carries a top-level notes field, and the
+// runner validates + ships it end-to-end. This is the exact run-f7a4b71b
+// hole: on this path a benign top-level overflow field must validate
+// (declared) rather than fail closed.
+func TestRun_AcceptanceStage_FileFallback_NotesShips(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	invoker := &fakeInvoker{
+		canned: agent.Result{OK: true},
+		onInvoke: func(_ int, _ agent.Invocation) {
+			mustWrite(t, acceptanceKeyedVerdictPath(),
+				`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}],"notes":"preview was slow to boot but all criteria passed"}`)
+		},
+	}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK (notes on the schemaless file path must validate):\n%s", got, stderr.String())
+	}
+	if fu.gotAcceptanceArgs == nil {
+		t.Fatal("ShipAcceptance not called on the notes-carrying file-fallback path")
+	}
+	var shipped acceptanceVerdict
+	if err := json.Unmarshal(fu.gotAcceptanceArgs.Body, &shipped); err != nil {
+		t.Fatalf("unmarshal shipped verdict: %v", err)
+	}
+	if shipped.Verdict != "passed" || shipped.Notes != "preview was slow to boot but all criteria passed" {
+		t.Errorf("shipped verdict = %+v, want passed with notes preserved", shipped)
+	}
+}
+
+// TestRun_AcceptanceStage_StaleFallbackCleared: a stale verdict left at
+// the run/stage-keyed fallback path by a PRIOR attempt must be removed
+// BEFORE the acceptance agent runs. Here the agent produces neither
+// StructuredOutput nor a fresh file; without the pre-run clear,
+// captureAcceptanceVerdict would read and ship the stale bytes. With the
+// clear (#1535 fix-up, keyed by #1777) the stage instead demotes to
+// category-B acceptance_verdict_missing and nothing ships.
+func TestRun_AcceptanceStage_StaleFallbackCleared(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	// Simulate a stale verdict from a previous attempt at the keyed path.
+	mustWrite(t, acceptanceKeyedVerdictPath(),
+		`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}]}`)
+	// The agent settles OK but writes NO fresh verdict (no StructuredOutput,
+	// no onInvoke file write).
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true}})
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure (stale verdict must not resurrect):\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"event":"acceptance_verdict_missing"`) {
+		t.Errorf("stale fallback must be cleared → acceptance_verdict_missing, got: %s", out)
+	}
+	if fu.gotAcceptanceArgs != nil {
+		t.Error("ShipAcceptance must not ship a prior run's stale verdict")
+	}
+}
+
+// TestRun_AcceptanceStage_StaleLegacyFallbackCleared (#1777, binding condition
+// 2 / condition 3): a stale verdict left at the LEGACY fixed path by a foreign
+// run must ALSO be removed before the agent runs — the pre-spawn stale-clear
+// covers BOTH the keyed AND the legacy path, since captureAcceptanceVerdict
+// falls back to reading the legacy path. Without the legacy arm of the clear,
+// an agent that produces no fresh verdict would resurrect the foreign stale
+// bytes via the legacy fallback read. With it, the stage demotes to category-B
+// acceptance_verdict_missing and nothing ships.
+func TestRun_AcceptanceStage_StaleLegacyFallbackCleared(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	// A stale verdict from a foreign run at the LEGACY shared path.
+	mustWrite(t, legacyAcceptanceVerdictPath,
+		`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}]}`)
+	// The agent settles OK but writes NO fresh verdict at either path.
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true}})
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure (stale legacy verdict must not resurrect):\n%s", got, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `"event":"acceptance_verdict_missing"`) {
+		t.Errorf("stale legacy fallback must be cleared → acceptance_verdict_missing, got: %s", stderr.String())
+	}
+	if fu.gotAcceptanceArgs != nil {
+		t.Error("ShipAcceptance must not ship a foreign run's stale legacy verdict")
+	}
+	// The stale-clear removed the legacy file before spawn.
+	if _, statErr := os.Stat(legacyAcceptanceVerdictPath); !os.IsNotExist(statErr) {
+		t.Errorf("legacy verdict path should have been cleared, stat err = %v", statErr)
+	}
+}
+
+// TestRun_AcceptanceStage_LegacyFallbackRead (#1777, binding condition 1): the
+// acceptance prompt still names the legacy fixed path, so an agent that writes
+// its verdict there (keyed path absent) must be read via the legacy fallback and
+// shipped — never stranded in verdict-missing. An acceptance_verdict_legacy_path
+// deprecation event is emitted.
+func TestRun_AcceptanceStage_LegacyFallbackRead(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	invoker := &fakeInvoker{
+		canned: agent.Result{OK: true},
+		onInvoke: func(_ int, _ agent.Invocation) {
+			// Agent writes ONLY the legacy path (keyed path stays absent).
+			mustWrite(t, legacyAcceptanceVerdictPath,
+				`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}]}`)
+		},
+	}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK (legacy-path verdict must ship):\n%s", got, stderr.String())
+	}
+	if fu.gotAcceptanceArgs == nil {
+		t.Fatal("ShipAcceptance not called on the legacy-fallback path")
+	}
+	if !strings.Contains(stderr.String(), `"event":"acceptance_verdict_legacy_path"`) {
+		t.Errorf("expected acceptance_verdict_legacy_path deprecation event, got: %s", stderr.String())
+	}
+}
+
+// TestRun_AcceptanceStage_RedactionInShipAndBundle is the redaction
+// done-means test: a credential-shaped string in criteria[].observed is
+// redacted in BOTH the shipped body bytes and the acceptance_evidence
+// event payload of BOTH bundle variants.
+func TestRun_AcceptanceStage_RedactionInShipAndBundle(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	secret := "ghp_" + strings.Repeat("b", 36)
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{
+		OK: true,
+		StructuredOutput: []byte(
+			`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed","observed":"instance echoed ` + secret + `"}]}`),
+	}})
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if fu.gotAcceptanceArgs == nil {
+		t.Fatal("ShipAcceptance not called")
+	}
+	if strings.Contains(string(fu.gotAcceptanceArgs.Body), secret) {
+		t.Error("credential survived into the shipped acceptance body")
+	}
+	if !strings.Contains(string(fu.gotAcceptanceArgs.Body), "[REDACTED:") {
+		t.Error("shipped body carries no redaction marker")
+	}
+	// Both uploaded bundle variants must carry the redacted evidence.
+	if len(fu.gotShipCalls) != 2 {
+		t.Fatalf("ShipTrace calls = %d, want 2 (raw + redacted)", len(fu.gotShipCalls))
+	}
+	for _, call := range fu.gotShipCalls {
+		plain, err := gunzip(call.Bundle)
+		if err != nil {
+			t.Fatalf("gunzip %s bundle: %v", call.Variant, err)
+		}
+		if !strings.Contains(string(plain), "acceptance_evidence") {
+			t.Errorf("%s bundle missing acceptance_evidence event", call.Variant)
+		}
+		if strings.Contains(string(plain), secret) {
+			t.Errorf("credential survived into the %s bundle", call.Variant)
+		}
+	}
+}
+
+// --- E31.18 / #1569: pre-spawn target-identity gate wiring ------------------
+
+// passedVerdict is a criteria-valid canned StructuredOutput for gate tests
+// that reach the agent (acceptanceStageSetup serves AC1/AC2).
+const passedVerdict = `{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}]}`
+
+// TestRun_AcceptanceStage_TargetStale_FailsPreSpawn: the declared target
+// answers with a git_sha that is not the expected merge-candidate head —
+// the stage fails category-C acceptance_target_stale BEFORE any agent
+// spawn, with expected-vs-got in the detail.
+func TestRun_AcceptanceStage_TargetStale_FailsPreSpawn(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"0000000"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"reason":"acceptance_target_stale"`) ||
+		!strings.Contains(out, `"category":"C"`) {
+		t.Errorf("missing category-C acceptance_target_stale failure: %s", out)
+	}
+	if !strings.Contains(out, testExpectedSHA) || !strings.Contains(out, "0000000") {
+		t.Errorf("failure detail must carry expected vs got: %s", out)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0 (stale target must never be validated)", invoker.callIdx)
+	}
+	if fu.gotAcceptanceArgs != nil {
+		t.Error("ShipAcceptance must not be called on a stale-target failure")
+	}
+}
+
+// TestRun_AcceptanceStage_TargetUnreachable_FailsPreSpawn: nothing answers
+// at the declared target on either scheme — category-C
+// acceptance_target_unreachable, no spawn.
+func TestRun_AcceptanceStage_TargetUnreachable_FailsPreSpawn(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	fu.promptResp.EgressTargetHosts = []string{closedPortHost(t)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `"reason":"acceptance_target_unreachable"`) ||
+		!strings.Contains(stderr.String(), `"category":"C"`) {
+		t.Errorf("missing category-C acceptance_target_unreachable failure: %s", stderr.String())
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_ProvisionFailure_FailsPreSpawn: the operator's
+// preview provision hook exits non-zero — category-C
+// acceptance_preview_provision_failed carrying the exit state and output
+// tail, no spawn.
+func TestRun_AcceptanceStage_ProvisionFailure_FailsPreSpawn(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	fu.promptResp.EgressTargetHosts = []string{closedPortHost(t)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	t.Setenv(previewCmdEnv, "echo provision-broke; exit 7")
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"reason":"acceptance_preview_provision_failed"`) ||
+		!strings.Contains(out, `"category":"C"`) {
+		t.Errorf("missing category-C acceptance_preview_provision_failed failure: %s", out)
+	}
+	if !strings.Contains(out, "exit status 7") || !strings.Contains(out, "provision-broke") {
+		t.Errorf("detail must carry exit code and output tail: %s", out)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_PostProvisionFailure_TeardownRuns (binding
+// approval condition 2): a failure AFTER a successful provision — here a
+// stale-target gate failure — must still run the preview teardown before
+// the stage failure returns, so no preview instance is left behind.
+func TestRun_AcceptanceStage_PostProvisionFailure_TeardownRuns(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"0000000"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	marker := markerPath(t)
+	t.Setenv(previewCmdEnv, "true")
+	t.Setenv(previewTeardownCmdEnv, "echo torn > "+marker)
+	t.Setenv(previewReadyTimeoutSecsEnv, "1")
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `"reason":"acceptance_target_stale"`) {
+		t.Errorf("missing acceptance_target_stale failure: %s", stderr.String())
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("teardown must run on a post-provision gate failure (no preview left behind): %v", err)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_ReadinessTimeout_TeardownRuns (binding approval
+// condition 2, second enumerated path): provision succeeds but the preview
+// never becomes ready — the stage fails category-C and the teardown still
+// runs before the failure returns.
+func TestRun_AcceptanceStage_ReadinessTimeout_TeardownRuns(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	fu.promptResp.EgressTargetHosts = []string{closedPortHost(t)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	marker := markerPath(t)
+	t.Setenv(previewCmdEnv, "true")
+	t.Setenv(previewTeardownCmdEnv, "echo torn > "+marker)
+	t.Setenv(previewReadyTimeoutSecsEnv, "1")
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"reason":"acceptance_target_unreachable"`) ||
+		!strings.Contains(out, "not ready within") {
+		t.Errorf("missing not-ready acceptance_target_unreachable failure: %s", out)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("teardown must run on a readiness timeout (no preview left behind): %v", err)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_TargetUnverifiable_WarnsAndSpawns: the target is
+// reachable but exposes no git_sha build identifier — the gate warns
+// acceptance_target_unverified and the agent still spawns (mixed-version
+// compat posture).
+func TestRun_AcceptanceStage_TargetUnverifiable_WarnsAndSpawns(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"status":"ok"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	invoker := &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(passedVerdict),
+	}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `"event":"acceptance_target_unverified"`) {
+		t.Errorf("missing acceptance_target_unverified warn: %s", stderr.String())
+	}
+	if invoker.callIdx != 1 {
+		t.Errorf("agent invoked %d times, want 1 (unverifiable proceeds)", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_NoTargetHosts_SkipsProbe: a spec with no
+// declared egress target hosts preserves the existing behavior — no
+// probe, no gate events, agent spawns.
+func TestRun_AcceptanceStage_NoTargetHosts_SkipsProbe(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA // expectation without hosts
+	invoker := &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(passedVerdict),
+	}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "acceptance_target_") {
+		t.Errorf("no-hosts stage must skip the probe entirely: %s", stderr.String())
+	}
+	if invoker.callIdx != 1 {
+		t.Errorf("agent invoked %d times, want 1", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_TargetVerified_SpawnsAndTearsDownAfterVerdict:
+// the happy path — the target serves the expected head SHA, the gate logs
+// acceptance_target_verified, the agent runs, the verdict ships, and the
+// deferred teardown has run by the time run() returns.
+func TestRun_AcceptanceStage_TargetVerified_SpawnsAndTearsDownAfterVerdict(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	marker := markerPath(t)
+	t.Setenv(previewTeardownCmdEnv, "echo torn > "+marker)
+	invoker := &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(passedVerdict),
+	}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `"event":"acceptance_target_verified"`) ||
+		!strings.Contains(stderr.String(), `"git_sha":"abc1234"`) {
+		t.Errorf("missing acceptance_target_verified{git_sha}: %s", stderr.String())
+	}
+	if fu.gotAcceptanceArgs == nil {
+		t.Fatal("verdict must ship on the verified path")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("teardown must have run by stage end: %v", err)
+	}
+	if invoker.callIdx != 1 {
+		t.Errorf("agent invoked %d times, want 1", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_PreviewEnvExcludedFromAgent: the
+// FISHHAWK_ACCEPTANCE_PREVIEW_* variables are runner-process config —
+// acceptenv's default-deny allow-list must drop them from the agent
+// invocation env by omission (no acceptenv change was needed for #1569).
+func TestRun_AcceptanceStage_PreviewEnvExcludedFromAgent(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	t.Setenv(previewCmdEnv, "true")
+	t.Setenv(previewTeardownCmdEnv, "true")
+	t.Setenv(previewProvisionTimeoutSecsEnv, "30")
+	t.Setenv(previewReadyTimeoutSecsEnv, "5")
+	invoker := &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(passedVerdict),
+	}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if invoker.gotInv == nil {
+		t.Fatal("invocation not captured")
+	}
+	for _, kv := range invoker.gotInv.BaseEnv {
+		if strings.HasPrefix(kv, "FISHHAWK_ACCEPTANCE_PREVIEW") {
+			t.Errorf("preview config leaked into the agent env: %s", kv)
+		}
+	}
+}
+
+// TestAcceptenv_ExcludesPreviewVars pins the exclusion at the acceptenv
+// layer directly: every FISHHAWK_ACCEPTANCE_PREVIEW_* knob is dropped by
+// the default-deny allow-list (they carry no passthrough prefix).
+func TestAcceptenv_ExcludesPreviewVars(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		previewCmdEnv + "=scripts/dev preview",
+		previewTeardownCmdEnv + "=scripts/dev preview-down",
+		previewProvisionTimeoutSecsEnv + "=300",
+		previewReadyTimeoutSecsEnv + "=60",
+	}
+	env, refused := acceptenv.Env(base, "http://127.0.0.1:9")
+	if len(refused) != 0 {
+		t.Errorf("refused = %v, want none (excluded by omission, not by deny)", refused)
+	}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "FISHHAWK_ACCEPTANCE_PREVIEW") {
+			t.Errorf("preview var survived acceptenv: %s", kv)
+		}
+	}
+}
+
+// TestRun_AcceptanceStage_ProvisionWithoutTeardown_WarnsMissingTeardown
+// (E36.2 / #1640): a provision command with NO teardown command emits the
+// advisory acceptance_preview_teardown_missing warning — and, because the
+// warning is advisory-only (never fail-closed), the stage still provisions,
+// verifies, spawns, and ships its verdict (run == exitOK). This locks BOTH
+// the diagnostic branch and that it does not block provisioning.
+func TestRun_AcceptanceStage_ProvisionWithoutTeardown_WarnsMissingTeardown(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	t.Setenv(previewCmdEnv, "true")     // provision set...
+	t.Setenv(previewTeardownCmdEnv, "") // ...teardown explicitly empty (unset).
+	invoker := &fakeInvoker{canned: agent.Result{
+		OK:               true,
+		StructuredOutput: []byte(passedVerdict),
+	}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run(args, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK (teardown-missing is advisory, not fail-closed):\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"event":"acceptance_preview_teardown_missing"`) {
+		t.Errorf("missing acceptance_preview_teardown_missing diagnostic: %s", out)
+	}
+	if fu.gotAcceptanceArgs == nil {
+		t.Error("verdict must still ship (advisory warning does not block the stage)")
+	}
+	if invoker.callIdx != 1 {
+		t.Errorf("agent invoked %d times, want 1 (provisioning proceeds after the warning)", invoker.callIdx)
+	}
+}
+
+// TestRun_NonAcceptanceStage_PreviewEnvSet_GateNeverRuns (E36.2 / #1640):
+// a NON-acceptance stage (implement) with the full FISHHAWK_ACCEPTANCE_PREVIEW_*
+// env set to marker-writing commands must NEVER invoke the preview gate — no
+// acceptance_preview_/acceptance_target_ event is logged and neither the
+// provision nor the teardown marker file is written. This is the
+// no-dangling-teardown guarantee asserted on observable output: the gate and
+// its hooks are structurally skipped for stages that are not acceptance.
+func TestRun_NonAcceptanceStage_PreviewEnvSet_GateNeverRuns(t *testing.T) {
+	implementEnv(t, "kuhlman-labs/fishhawk", "main")
+	provisionMarker := markerPath(t)
+	teardownMarker := markerPath(t)
+	t.Setenv(previewCmdEnv, "echo provisioned > "+provisionMarker)
+	t.Setenv(previewTeardownCmdEnv, "echo torn > "+teardownMarker)
+
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true}})
+	fu := newFakeUploader(t)
+	stageID := "22222222-3333-4444-5555-666666666666"
+	fu.promptResp = &upload.FetchedPrompt{
+		StageID:    stageID,
+		StageType:  "implement",
+		Prompt:     "implement",
+		PromptHash: "h",
+	}
+	withFakeUploader(t, fu)
+	withFakeGitOps(t, &fakePusher{}, &fakePROpener{})
+
+	var stderr strings.Builder
+	got := run([]string{
+		"--run-id", "11111111-2222-3333-4444-555555555555",
+		"--backend-url", "https://api.fishhawk.test",
+		"--workflow", "feature_change", "--stage", "implement",
+		"--stage-id", stageID,
+		"--fetch-prompt",
+		"--upload-trace",
+	}, &stderr)
+	if got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if strings.Contains(out, "acceptance_preview_") || strings.Contains(out, "acceptance_target_") {
+		t.Errorf("non-acceptance stage must fire NO preview/target gate event: %s", out)
+	}
+	if _, err := os.Stat(provisionMarker); err == nil {
+		t.Error("provision hook must not run on a non-acceptance stage")
+	}
+	if _, err := os.Stat(teardownMarker); err == nil {
+		t.Error("teardown hook must not run on a non-acceptance stage (no dangling teardown)")
+	}
+}
+
+// TestRun_AcceptanceStage_ExpectedHeadSHASeam_JSONToGate (binding approval
+// condition 1 — the seam through-test): the expected head SHA travels from
+// the backend's fetched-prompt JSON, through the runner's real prompt
+// decode (upload.FetchPrompt against an httptest backend — no fake
+// uploader struct), INTO the pre-spawn gate consumer, whose stale failure
+// detail must echo that exact SHA. A wiring break anywhere between decode
+// and gate use fails this test.
+func TestRun_AcceptanceStage_ExpectedHeadSHASeam_JSONToGate(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	repo, runGit := compileGateRepo(t)
+	mustWrite(t, filepath.Join(repo, "README.md"), "hello\n")
+	runGit("add", "-A")
+	runGit("commit", "-m", "initial")
+
+	const seamSHA = "feedf00dfeedf00dfeedf00dfeedf00dfeedf00d"
+	healthz, _ := healthzServer(t, 200, `{"git_sha":"1234567"}`) // stale vs seamSHA
+
+	promptJSON := `{
+		"stage_id": "22222222-3333-4444-5555-666666666666",
+		"stage_type": "acceptance",
+		"prompt": "Validate the running instance against the criteria.",
+		"prompt_hash": "deadbeef",
+		"acceptance_criteria_ids": ["AC1"],
+		"egress_target_hosts": ["` + hostOf(healthz) + `"],
+		"acceptance_expected_head_sha": "` + seamSHA + `"
+	}`
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/signing-key"):
+			_, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Error(err)
+				http.Error(w, "keygen", 500)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"run_id":      "11111111-2222-3333-4444-555555555555",
+				"public_key":  base64.StdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey)),
+				"private_key": base64.StdEncoding.EncodeToString(priv),
+				"issued_at":   time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC),
+				"expires_at":  time.Date(2026, 7, 2, 12, 30, 0, 0, time.UTC),
+			})
+		case strings.HasSuffix(r.URL.Path, "/prompt"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(promptJSON))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(backend.Close)
+
+	// REAL wire client — the prompt JSON above goes through the production
+	// upload.FetchPrompt decode, not a canned struct.
+	origClient := newUploadClient
+	newUploadClient = func(string) uploadClient { return upload.New(backend.URL) }
+	t.Cleanup(func() { newUploadClient = origClient })
+
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run([]string{
+		"--run-id", "11111111-2222-3333-4444-555555555555",
+		"--backend-url", backend.URL,
+		"--workflow", "feature_change",
+		"--stage", "acceptance",
+		"--stage-id", "22222222-3333-4444-5555-666666666666",
+		"--fetch-prompt",
+		"--working-dir", repo,
+		"--upload-trace",
+	}, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure (stale gate):\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `"reason":"acceptance_target_stale"`) ||
+		!strings.Contains(out, `"category":"C"`) {
+		t.Fatalf("missing category-C acceptance_target_stale failure: %s", out)
+	}
+	// The load-bearing seam assertion: the gate's failure detail carries
+	// the exact SHA that entered as fetched-prompt JSON.
+	if !strings.Contains(out, seamSHA) {
+		t.Errorf("gate detail must echo the wire-decoded expected head SHA %s: %s", seamSHA, out)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+}

@@ -1,0 +1,501 @@
+// Package planreview defines the verdict types, authority resolution
+// logic, and audit payload for plan-review agents (ADR-027).
+//
+// Authority modes control whether agent verdicts can block stage
+// advancement (gating) or are surfaced for human consumption only
+// (advisory). The three modes are derived from the stage's
+// ReviewersConfig via ResolveAuthority.
+package planreview
+
+import "github.com/kuhlman-labs/fishhawk/backend/internal/spec"
+
+// Verdict is the review agent's conclusion on a plan artifact.
+// The closed set matches the verdict JSON schema emitted by the
+// review-agent prompt.
+type Verdict string
+
+// Closed verdict set per ADR-027.
+const (
+	VerdictApprove             Verdict = "approve"
+	VerdictApproveWithConcerns Verdict = "approve_with_concerns"
+	VerdictReject              Verdict = "reject"
+)
+
+// AllVerdicts is the single source of truth for the closed Verdict set
+// (#1324). It is the ONE list both VerdictSchema()'s `verdict` enum array and
+// the Verdict.Valid validation path derive from — every reviewer adapter
+// validates through Verdict.Valid rather than a private hand-maintained map, so
+// adding a Verdict constant without also listing it here is impossible to do
+// silently: the new constant would be absent from BOTH the schema enum and the
+// accepted set together, and the schema drift test asserts this list equals the
+// schema enum. The ordering is the canonical approve→reject ordering and is the
+// order emitted into the schema enum.
+var AllVerdicts = []Verdict{
+	VerdictApprove,
+	VerdictApproveWithConcerns,
+	VerdictReject,
+}
+
+// Valid reports whether v is a member of the closed AllVerdicts set. It is the
+// canonical verdict-validation path the reviewer adapters consume (#1324),
+// replacing their previously per-adapter validVerdicts maps so there is exactly
+// one accepted-verdict list, shared with VerdictSchema().
+func (v Verdict) Valid() bool {
+	for _, known := range AllVerdicts {
+		if v == known {
+			return true
+		}
+	}
+	return false
+}
+
+// ConcernSeverity classifies the weight of a reviewer concern.
+type ConcernSeverity string
+
+// Concern severity levels per ADR-027 / #560 issue body.
+const (
+	SeverityHigh   ConcernSeverity = "high"
+	SeverityMedium ConcernSeverity = "medium"
+	SeverityLow    ConcernSeverity = "low"
+)
+
+// AllConcernSeverities is the single source of truth for the closed
+// ConcernSeverity set (#1324), consumed by VerdictSchema()'s concern `severity`
+// enum for the same no-drift reason as AllVerdicts. The ordering is the
+// canonical high→low ordering and is the order emitted into the schema enum.
+var AllConcernSeverities = []ConcernSeverity{
+	SeverityHigh,
+	SeverityMedium,
+	SeverityLow,
+}
+
+// Valid reports whether s is a member of the closed AllConcernSeverities set.
+func (s ConcernSeverity) Valid() bool {
+	for _, known := range AllConcernSeverities {
+		if s == known {
+			return true
+		}
+	}
+	return false
+}
+
+// Concern is one flagged issue within a review verdict.
+// Severity drives how the concern is surfaced to the operator;
+// Category is a short classifier (e.g. "scope", "security");
+// Note is the reviewer's free-form explanation.
+type Concern struct {
+	Severity ConcernSeverity `json:"severity"`
+	Category string          `json:"category"`
+	Note     string          `json:"note"`
+
+	// SuggestedPatch optionally carries a unified diff that applies to the
+	// PR branch and mechanically resolves the concern (E22.X / #1165).
+	// Implement reviewers populate it ONLY for mechanical concerns whose
+	// fix is a small self-contained diff; it is the input to the
+	// near-deterministic fix-up apply path. omitempty keeps reviewer
+	// output predating the field byte-identical, and encoding/json ignores
+	// the absent member in both directions so old verdicts decode unchanged.
+	SuggestedPatch string `json:"suggested_patch,omitempty"`
+
+	// Provenance is a SERVER-INTERNAL marker recording that this concern was
+	// synthesized from an ADR-050-attacker-influenced source rather than
+	// authored by an operator or a review agent (ADR-050 / E31.8 / #1613).
+	// When set to ConcernProvenanceAcceptance the fix-up prompt renderer
+	// routes the concern's free-text through the sanitizeUntrustedComment
+	// quarantine envelope (structure-neutralized, DATA-not-instructions
+	// framing) instead of the trusted MANDATORY / win-on-conflict framing,
+	// closing the injected-acceptance-agent -> binding-implement-instruction
+	// chain. It is NEVER populated by a review agent — VerdictSchema()
+	// deliberately omits `provenance`, so a reviewer cannot smuggle it in via
+	// the closed (additionalProperties:false) verdict schema; it is stamped
+	// only server-side at synthesis. omitempty keeps every reviewer-emitted
+	// verdict and every already-persisted concern byte-identical, and
+	// encoding/json ignores the absent member in both directions so a concern
+	// without provenance decodes with the zero value (empty string) and
+	// renders on the unchanged trusted path.
+	Provenance string `json:"provenance,omitempty"`
+
+	// SettledRef optionally echoes the stable id of a concern listed in the
+	// implement-review prompt's "Settled concerns" ledger (#1913) that this
+	// concern re-raises. It is the lineage tag the deterministic server-side
+	// re-litigation guard keys on: a concern whose SettledRef resolves to a
+	// same-run/same-stage WAIVED or DEFERRED concern and whose NewEvidence is
+	// empty is recorded as a concern_relitigation_suppressed audit entry rather
+	// than minted as a fresh open concern row — closing the round-over-round
+	// churn where a reviewer re-raises an operator-arbitrated finding reworded.
+	// A re-raise of an ADDRESSED or SUPERSEDED ledger entry stays insertable
+	// (a genuine regression of an addressed fix must reach the operator); the
+	// tag is still requested for lineage. omitempty keeps reviewer output
+	// predating the field byte-identical, and encoding/json ignores the absent
+	// member in both directions so old verdicts decode with an empty value.
+	SettledRef string `json:"settled_ref,omitempty"`
+
+	// NewEvidence optionally carries the reviewer's justification that a
+	// re-raise of a settled concern (SettledRef) rests on genuinely new
+	// evidence rather than re-litigating the operator's arbitration (#1913).
+	// A non-empty NewEvidence disarms the re-litigation guard for that
+	// concern — it falls open to the normal insert so a real regression is
+	// never discarded. omitempty keeps pre-#1913 verdicts byte-identical.
+	NewEvidence string `json:"new_evidence,omitempty"`
+}
+
+// ConcernProvenanceAcceptance marks a Concern synthesized from the acceptance
+// agent's attacker-influenceable free-text verdict (the E31.8 class-1
+// acceptance-failure triage path). A concern carrying this provenance is
+// rendered by the implement fix-up prompt through the untrusted-comment
+// quarantine envelope rather than as trusted binding fix-up text (#1613).
+const ConcernProvenanceAcceptance = "acceptance"
+
+// Usage is the token usage a reviewer backend reports for one review
+// invocation (#681). It is captured at the reviewer CONTRACT boundary so
+// the server can record advisory reviewer agent cost backend-agnostically
+// at the plan_reviewed / implement_reviewed call site, never branching on
+// which adapter (local subprocess, SDK, future) actually ran.
+//
+// Known is the graceful-degradation marker: a backend that cannot report
+// usage leaves Known false (with zero-value token counts), and the server
+// records the cost at usd=0 with known_usage=false rather than guessing —
+// mirroring the cost/pricing unknown-model ok=false contract.
+//
+// Normalized accounting invariant (#1010, supersedes the #995 asymmetry):
+// InputTokens is the cache-EXCLUSIVE fresh input-token count for EVERY
+// adapter, and the cache-served portion is always ADDITIONAL to
+// InputTokens — total input-side tokens = InputTokens + cache read +
+// cache write, uniformly. Each adapter converts its backend's raw
+// reporting to this contract at the boundary: codex's per-turn raw
+// `input_tokens` INCLUDES `cached_input_tokens` (pinned against codex-cli
+// 0.137.0), so the codex adapter subtracts the cached sum (clamped at 0);
+// the Anthropic-side `input_tokens` already EXCLUDES cache reads/writes
+// and passes through unchanged. Turns makes a multi-turn agentic blowup
+// (many turns each re-sending the growing conversation) visible instead
+// of a single opaque sum.
+//
+// Cache split (ADR-044 / #1343): the single former CachedInputTokens
+// field is split into the three-bucket model — fresh input
+// (InputTokens), cache READ (cache-served, cheaper), and cache WRITE
+// (cache-creation, premium) — so the reviewer cost path can price the
+// read/write portions at their separate vendor rates. The
+// CachedInputTokens() accessor returns read+write so the existing
+// cost_recorded `cached_input_tokens` total stays computable (back-compat).
+type Usage struct {
+	InputTokens  int
+	OutputTokens int
+	// CacheReadInputTokens is the cache-served (read) portion of the
+	// input side, ADDITIONAL to InputTokens. Priced at the cheaper
+	// cache-read rate. claudecode surfaces it from the envelope's
+	// cache_read_input_tokens; codex maps its single cached_input_tokens
+	// here; the anthropic adapter reads it from the SDK Usage block.
+	CacheReadInputTokens int
+	// CacheWriteInputTokens is the cache-creation (write) portion of the
+	// input side, ADDITIONAL to InputTokens. Priced at the premium
+	// cache-write rate. claudecode surfaces it from the envelope's
+	// cache_creation_input_tokens; the anthropic adapter reads it from the
+	// SDK Usage block; codex has no cache-write signal and leaves it 0.
+	CacheWriteInputTokens int
+	// Turns is the number of model turns the invocation took: summed
+	// turn.completed lines for codex, 1 for the single-shot adapters
+	// (claudecode --print, anthropic Messages). 0 when unknown.
+	Turns int
+	Known bool
+}
+
+// CachedInputTokens returns the total cache-served portion of the input
+// side — the sum of the cache READ and cache WRITE buckets. It replaces
+// the former CachedInputTokens field (#1343): every prior reader of that
+// summed total keeps working through this accessor while the read/write
+// split is recorded additively. Usage stays a comparable struct (all
+// int/bool fields), so zero-value equality comparisons still hold.
+func (u Usage) CachedInputTokens() int {
+	return u.CacheReadInputTokens + u.CacheWriteInputTokens
+}
+
+// ConcernResolution is one reviewer judgment on a PRIOR concern listed
+// in the implement-review prompt's delta-verification section (E22.X /
+// #984). ID is the concern's stable UUID echoed back from the prompt;
+// Resolution is one of "confirmed" (the diff resolves it), "reopened"
+// (it does not), or "superseded" (overtaken by a different change). The
+// server tolerantly maps these onto the concern state machine —
+// unknown IDs and resolution strings are warn-and-skipped, never a
+// gate failure.
+type ConcernResolution struct {
+	ID         string `json:"id"`
+	Resolution string `json:"resolution"`
+	Note       string `json:"note,omitempty"`
+}
+
+// ReviewVerdict is the structured response emitted by a review agent.
+// The review-agent prompt instructs agents to return only this shape
+// as a JSON object — no prose, no re-planning.
+type ReviewVerdict struct {
+	Verdict  Verdict   `json:"verdict"`
+	Concerns []Concern `json:"concerns,omitempty"`
+	FreeForm string    `json:"free_form,omitempty"`
+
+	// ConcernResolutions carries the reviewer's per-concern verdicts on
+	// the prior concerns threaded into a re-review prompt (#984). Absent
+	// (nil) on a first review and on output from reviewers predating the
+	// field — encoding/json ignores unknown members in both directions,
+	// so old reviewer output stays valid.
+	ConcernResolutions []ConcernResolution `json:"concern_resolutions,omitempty"`
+
+	// Usage is the reviewer backend's token usage for this invocation,
+	// populated by the adapter AFTER it decodes the verdict JSON — usage
+	// comes from the API/CLI envelope, not the model-emitted verdict body.
+	// The `json:"-"` tag isolates it from the agent-JSON decode so a model
+	// that echoes a "usage" key in its response cannot spoof the recorded
+	// cost figure. Zero-value with Known=false when the backend cannot
+	// report usage (graceful degradation).
+	Usage Usage `json:"-"`
+}
+
+// AuthorityMode determines whether agent verdicts gate stage advancement.
+type AuthorityMode string
+
+// Authority modes per ADR-027 §3 decision table.
+const (
+	// AuthorityGating means an agent rejection blocks the plan stage
+	// from advancing to awaiting_approval. Applies when agent>0 and
+	// human==0: no human approver is present to override the agent.
+	AuthorityGating AuthorityMode = "gating"
+
+	// AuthorityAdvisory means agent verdicts are recorded and surfaced
+	// but cannot block stage advancement. Applies when agent>0 and
+	// human>0: the human approver is the authoritative gate.
+	AuthorityAdvisory AuthorityMode = "advisory"
+
+	// AuthorityGateless means no review agents are configured and the
+	// plan stage proceeds without agent review. Applies when agent==0.
+	AuthorityGateless AuthorityMode = "gateless"
+)
+
+// ResolveAuthority maps a ReviewersConfig to the applicable authority
+// mode using the ADR-027 §3 decision table:
+//
+//	agent>0 && human==0 → gating
+//	agent>0 && human>0  → advisory
+//	agent==0            → gateless
+//
+// The agent count is the effective count (ReviewersConfig.AgentCount):
+// a heterogeneous `agents` list (#955) supersedes the bare integer, so
+// heterogeneity changes who reviews, never the gating semantics.
+func ResolveAuthority(r spec.ReviewersConfig) AuthorityMode {
+	switch {
+	case r.AgentCount() > 0 && r.Human == 0:
+		return AuthorityGating
+	case r.AgentCount() > 0 && r.Human > 0:
+		return AuthorityAdvisory
+	default:
+		return AuthorityGateless
+	}
+}
+
+// Settled reports whether a stage's configured agent reviews have all
+// reached a terminal state: at least configuredAgents terminal review
+// entries (plan_reviewed/implement_reviewed, *_review_failed,
+// *_review_skipped each count, so a timed-out or skipped reviewer
+// never strands the detection). Zero configured agents never settle —
+// there is nothing to wait for, and the caller's gateless branch owns
+// that case. This is the N-of-N detection the drive engine's
+// reviews_settled_gate rule (#1023) and the ADR-036 plan-approval
+// completion gate share.
+func Settled(configuredAgents, terminalEntries int) bool {
+	return configuredAgents > 0 && terminalEntries >= configuredAgents
+}
+
+// ReasonReviewerNotConfigured is the ReviewSkippedPayload.Reason for the
+// coarse degradation: the stage requested agent review but NO reviewer
+// backend was wired at all on the deployment (#574). It is distinct from
+// ReasonReviewerUnavailable, which is the per-reviewer capability gap.
+const ReasonReviewerNotConfigured = "reviewer_not_configured"
+
+// ReasonReviewerUnavailable is the ReviewSkippedPayload.Reason for the
+// per-reviewer capability gap (#1495): a deployment that HAS a reviewer
+// backend but cannot run THIS spec-declared reviewer's provider (its
+// FISHHAWKD_ENABLE_* / API-key capability gate is off). It is deliberately
+// distinct from a genuine reviewer error (plan_review_failed /
+// implement_review_failed) — the reviewer never ran because the deployment
+// lacks the capability, not because the invocation failed.
+const ReasonReviewerUnavailable = "reviewer_unavailable"
+
+// ReviewSkippedPayload is the JSON payload stored in an audit
+// entry with category "plan_review_skipped" / "implement_review_skipped"
+// (#574). It records that an agent review the spec requested did not run.
+// Two degradation reasons share this payload:
+//   - ReasonReviewerNotConfigured: no reviewer backend wired at all (#574).
+//   - ReasonReviewerUnavailable: this specific spec-declared reviewer's
+//     provider is unavailable on the deployment — the capability-gate
+//     degradation honoring the per-reviewer optional flag (#1495).
+//
+// Authority captures whether the skip degraded a gating or advisory gate;
+// in advisory mode the human gate remains authoritative.
+type ReviewSkippedPayload struct {
+	Reason           string        `json:"reason"`
+	ConfiguredAgents int           `json:"configured_agents"`
+	Authority        AuthorityMode `json:"authority"`
+
+	// Provider is the spec-declared reviewer provider that could not be run
+	// (#1495). Populated only on the ReasonReviewerUnavailable per-reviewer
+	// capability skip; empty (omitempty) on the coarse not-configured skip,
+	// which has no single provider. Keeps pre-#1495 payloads byte-identical.
+	Provider string `json:"provider,omitempty"`
+
+	// Optional records the per-reviewer optional flag the skip honored
+	// (#1495): true for a graceful quiet advisory-skip, false (default) for a
+	// loud surface (the deployment SHOULD have run it). omitempty keeps
+	// optional:false (the common case) and pre-#1495 payloads byte-identical.
+	Optional bool `json:"optional,omitempty"`
+}
+
+// ReviewStartedPayload is the JSON payload stored in an audit entry with
+// category "plan_review_started" / "implement_review_started" (#600). It
+// marks that a review agent was actually dispatched — emitted once per
+// stage at dispatch, only when agent>0 AND a PlanReviewer is wired (never
+// for the agent==0 "none" or nil-reviewer "skipped" branches). It is the
+// MCP-readable proxy that distinguishes a configured-and-running review
+// ('pending') from no review configured ('none'): the started entry is
+// appended before the per-reviewer loop writes the terminal *_reviewed
+// entries, so its audit sequence always precedes them under both gating
+// (synchronous) and advisory (detached) authority.
+type ReviewStartedPayload struct {
+	ConfiguredAgents int           `json:"configured_agents"`
+	Authority        AuthorityMode `json:"authority"`
+
+	// HeadSHA is the implement-review idempotency key (#797): the bundle's
+	// verify_run committed-tree head_sha, recorded on the
+	// implement_review_started entry so a retried raw upload (transient 5xx
+	// after the review already dispatched) is deduped on (stage_id,
+	// head_sha) before re-dispatching a second review. omitempty keeps the
+	// plan path byte-identical — plan_review_started has no diff/head_sha
+	// and passes "", so its payload is unchanged.
+	HeadSHA string `json:"head_sha,omitempty"`
+}
+
+// ReviewFailedPayload is the JSON payload stored in an audit entry with
+// category "plan_review_failed" / "implement_review_failed" (#664). It is
+// the terminal entry written when a wired reviewer invocation errors or
+// times out (a reviewer killed at FISHHAWKD_PLAN_REVIEW_TIMEOUT surfaces as
+// a Review error). One entry is appended per failed reviewer invocation.
+//
+// It is kept deliberately distinct from plan_reviewed / implement_reviewed
+// (which carry only the closed approve / approve_with_concerns / reject
+// verdict set) so a timeout or transport failure is never decoded as a real
+// verdict. Authority records whether the failure degraded a gating or
+// advisory gate; this entry is observability-only and does NOT change
+// gating advance/degrade semantics (#574). ReviewerModel is best-effort —
+// it is empty when the adapter failed before reporting which model ran.
+type ReviewFailedPayload struct {
+	Reason        string        `json:"reason"`
+	ReviewerModel string        `json:"reviewer_model,omitempty"`
+	Authority     AuthorityMode `json:"authority"`
+
+	// Timeout distinguishes a per-invocation budget kill from any other
+	// failure (#747): true when the reviewer was killed by the size-aware
+	// budget deadline (context.DeadlineExceeded at the call site), false for
+	// transport/decode/other errors. It is the additive discriminator the
+	// issue's "distinguish a timeout" requirement asks for — the audit
+	// category stays plan_review_failed / implement_review_failed so existing
+	// #664 and MCP await-review readers are unaffected. omitempty keeps the
+	// payload byte-identical to pre-#747 entries on the non-timeout path.
+	Timeout bool `json:"timeout,omitempty"`
+}
+
+// PlanReviewedPayload is the JSON payload stored in an audit entry
+// with category "plan_reviewed". One entry is appended per review
+// agent invocation.
+type PlanReviewedPayload struct {
+	ReviewerKind  string        `json:"reviewer_kind"`
+	ReviewerModel string        `json:"reviewer_model,omitempty"`
+	Authority     AuthorityMode `json:"authority"`
+	Verdict       Verdict       `json:"verdict"`
+	Concerns      []Concern     `json:"concerns,omitempty"`
+	FreeForm      string        `json:"free_form,omitempty"`
+
+	// InputTokens / OutputTokens surface the reviewer invocation's token
+	// usage on the review audit surface itself (#995), so a context-assembly
+	// blowup is visible where operators already read verdicts — not only in
+	// the cost_recorded ledger. InputTokens is the fresh (cache-exclusive)
+	// input count per the normalized Usage contract (#1010). omitempty keeps
+	// usage-free payloads byte-identical to pre-#995 entries.
+	InputTokens  int `json:"input_tokens,omitempty"`
+	OutputTokens int `json:"output_tokens,omitempty"`
+
+	// ReviewerVersion / ReviewerBinary record the resolved reviewer CLI's
+	// version and binary-path provenance for this invocation (#1768,
+	// completing the both-CLIs half of #1741 leg (a) for the REVIEWER
+	// surface). ReviewerVersion is the CLI's free-form version string (e.g.
+	// "0.30.5 (codex-cli)"), or "unknown" when the CLI is present but
+	// unprobeable; ReviewerBinary is the resolved binary name/path (e.g.
+	// "codex", or a FISHHAWKD_CODEX_BINARY override path). Both are populated
+	// only for a reviewer whose adapter implements the version-probe /
+	// binary-report capabilities (the codex subprocess adapter); the
+	// anthropic SDK and claudecode adapters implement neither, so both fields
+	// stay empty and omitempty keeps every pre-#1768 payload byte-identical —
+	// mirroring the InputTokens/OutputTokens additive-field posture above.
+	ReviewerVersion string `json:"reviewer_version,omitempty"`
+	ReviewerBinary  string `json:"reviewer_binary,omitempty"`
+}
+
+// ImplementReviewedPayload is the JSON payload stored in an audit entry
+// with category "implement_reviewed" (ADR-027 impl 2/2). It records one
+// implement-review agent invocation against the implement-stage diff. The
+// shape is identical to PlanReviewedPayload — the verdict, authority, and
+// concern semantics are the same; only the reviewed artifact (diff vs.
+// plan) differs. scope.files drift is surfaced as a {category:"scope"}
+// concern here rather than an auto-reject (ADR-027 Decision Q6).
+//
+// The companion "implement_review_skipped" category reuses
+// ReviewSkippedPayload — same reviewer-not-configured degradation story
+// as the plan stage.
+type ImplementReviewedPayload struct {
+	ReviewerKind  string        `json:"reviewer_kind"`
+	ReviewerModel string        `json:"reviewer_model,omitempty"`
+	Authority     AuthorityMode `json:"authority"`
+	Verdict       Verdict       `json:"verdict"`
+	Concerns      []Concern     `json:"concerns,omitempty"`
+	FreeForm      string        `json:"free_form,omitempty"`
+
+	// ConcernResolutions records the reviewer's delta-verification
+	// verdicts on prior concerns (#984) on the authoritative audit
+	// payload — the concern store applies them as a derived index.
+	// omitempty keeps resolution-free payloads byte-identical to
+	// pre-#984 entries, and old stored payloads decode unchanged.
+	ConcernResolutions []ConcernResolution `json:"concern_resolutions,omitempty"`
+
+	// InputTokens / OutputTokens mirror PlanReviewedPayload (#995): the
+	// reviewer invocation's token usage on the review audit surface.
+	// InputTokens is fresh (cache-exclusive) input per the normalized
+	// Usage contract (#1010).
+	InputTokens  int `json:"input_tokens,omitempty"`
+	OutputTokens int `json:"output_tokens,omitempty"`
+
+	// ReviewerVersion / ReviewerBinary mirror PlanReviewedPayload (#1768):
+	// the resolved reviewer CLI's version string and binary-path provenance
+	// for this invocation. Populated only for a capability-bearing reviewer
+	// (the codex subprocess adapter); empty for the anthropic/claudecode
+	// adapters, so omitempty keeps every pre-#1768 payload byte-identical.
+	ReviewerVersion string `json:"reviewer_version,omitempty"`
+	ReviewerBinary  string `json:"reviewer_binary,omitempty"`
+
+	// Origin marks a non-first-review provenance for the verdict (#1250).
+	// Empty on the first review and the parent-decomposition consolidated
+	// review (byte-identical). The base-rebase re-invoke supplemental pass
+	// sets Origin="base_rebase_reinvoke" so this additive verdict is
+	// labelable and so the pre-dispatch idempotency dedup can key on
+	// (stage_id, Origin, HeadSHA). omitempty keeps origin-free payloads
+	// byte-identical to pre-#1250 entries.
+	Origin string `json:"origin,omitempty"`
+
+	// HeadSHA is the re-landed head SHA the supplemental verdict is anchored
+	// to (#1250): the pushed tree the base-rebase re-invoke produced. Paired
+	// with Origin it forms the (stage_id, Origin, HeadSHA) idempotency key
+	// that dedups a retried PR-upload. Empty on every non-supplemental
+	// review; omitempty keeps those payloads byte-identical.
+	HeadSHA string `json:"head_sha,omitempty"`
+}
+
+// OriginBaseRebaseReinvoke is the ImplementReviewedPayload.Origin marker
+// for the base-rebase re-invoke supplemental implement-review pass (#1250).
+// The first review and the parent-decomposition consolidated review leave
+// Origin empty; only runSupplementalReinvokeReview stamps this value, which
+// the pre-dispatch idempotency dedup keys on together with HeadSHA.
+const OriginBaseRebaseReinvoke = "base_rebase_reinvoke"

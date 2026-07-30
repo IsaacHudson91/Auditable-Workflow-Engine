@@ -1,0 +1,1001 @@
+package run
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	rundb "github.com/kuhlman-labs/fishhawk/backend/internal/run/db"
+)
+
+// pgxQueries is the minimum surface used by both *pgxpool.Pool and
+// pgx.Tx, satisfied by both via their respective Begin/Acquire APIs.
+// Keeping the adapter agnostic here lets the same query code run
+// inside or outside a transaction.
+type pgxQueries interface {
+	rundb.DBTX
+}
+
+// postgresRepo is the production Repository implementation. State
+// transitions are wrapped in a SERIALIZABLE-eligible transaction
+// with SELECT … FOR UPDATE to prevent two concurrent transitions
+// from observing the same prior state.
+type postgresRepo struct {
+	pool *pgxpool.Pool
+}
+
+// NewPostgresRepository wraps a pgxpool.Pool to satisfy Repository.
+// Caller retains ownership of the pool and is responsible for Close.
+func NewPostgresRepository(pool *pgxpool.Pool) Repository {
+	return &postgresRepo{pool: pool}
+}
+
+// --- Run methods ---
+
+func (r *postgresRepo) CreateRun(ctx context.Context, p CreateRunParams) (*Run, error) {
+	q := rundb.New(r.pool)
+
+	var snapshotBytes []byte
+	if p.RequiredChecksSnapshot != nil {
+		b, err := json.Marshal(p.RequiredChecksSnapshot)
+		if err != nil {
+			return nil, fmt.Errorf("marshal required_checks_snapshot: %w", err)
+		}
+		snapshotBytes = b
+	}
+	var issueContextBytes []byte
+	if p.IssueContext != nil {
+		b, err := json.Marshal(p.IssueContext)
+		if err != nil {
+			return nil, fmt.Errorf("marshal issue_context: %w", err)
+		}
+		issueContextBytes = b
+	}
+
+	// The migration's column-level DEFAULT 1 only applies when the
+	// column is omitted from INSERT — since sqlc lists it in every
+	// generated INSERT, a zero in CreateRunParams would persist as 0
+	// and trip the SPA's "Retry 0/0" rendering. Promote 0 → 1 here so
+	// callers that don't set the field still get the sane default.
+	maxRetries := p.MaxRetriesSnapshot
+	if maxRetries <= 0 {
+		maxRetries = 1
+	}
+	// runner_kind: empty input → migration default `github_actions`.
+	// Same pattern as max_retries: sqlc emits the column on every
+	// INSERT, so we substitute the default at the repo layer
+	// instead of relying on the column default (which only fires
+	// when the INSERT omits the column).
+	runnerKind := p.RunnerKind
+	if runnerKind == "" {
+		runnerKind = RunnerKindGitHubActions
+	}
+	row, err := q.CreateRun(ctx, rundb.CreateRunParams{
+		ID:                     uuid.New(),
+		Repo:                   p.Repo,
+		WorkflowID:             p.WorkflowID,
+		WorkflowSha:            p.WorkflowSHA,
+		TriggerSource:          string(p.TriggerSource),
+		TriggerRef:             p.TriggerRef,
+		State:                  string(StatePending),
+		InstallationID:         p.InstallationID,
+		IdempotencyKey:         p.IdempotencyKey,
+		ParentRunID:            p.ParentRunID,
+		RequiredChecksSnapshot: snapshotBytes,
+		WorkflowSpec:           p.WorkflowSpec,
+		RetryAttempt:           int32(p.RetryAttempt),
+		MaxRetriesSnapshot:     int32(maxRetries),
+		RunnerKind:             runnerKind,
+		IssueContext:           issueContextBytes,
+		DecomposedFrom:         p.DecomposedFrom,
+		Drive:                  p.Drive,
+		SliceIndex:             intPtrToInt32Ptr(p.SliceIndex),
+		UpstreamRunID:          p.UpstreamRunID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create run: %w", err)
+	}
+	return rowToRun(row), nil
+}
+
+func (r *postgresRepo) GetRunByIdempotencyKey(ctx context.Context, repo, key string) (*Run, error) {
+	q := rundb.New(r.pool)
+	row, err := q.GetRunByIdempotencyKey(ctx, rundb.GetRunByIdempotencyKeyParams{
+		Repo:           repo,
+		IdempotencyKey: &key,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get run by idempotency_key: %w", err)
+	}
+	return rowToRun(row), nil
+}
+
+func (r *postgresRepo) GetRun(ctx context.Context, id uuid.UUID) (*Run, error) {
+	q := rundb.New(r.pool)
+	row, err := q.GetRun(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get run: %w", err)
+	}
+	return rowToRun(row), nil
+}
+
+func (r *postgresRepo) GetRunAccountID(ctx context.Context, id uuid.UUID) (string, error) {
+	q := rundb.New(r.pool)
+	acct, err := q.GetRunAccountID(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("get run account_id: %w", err)
+	}
+	if acct == nil {
+		return "", nil
+	}
+	return acct.String(), nil
+}
+
+func (r *postgresRepo) ListRuns(ctx context.Context, f ListRunsFilter) ([]*Run, error) {
+	if f.Limit <= 0 {
+		return nil, fmt.Errorf("list runs: limit must be > 0")
+	}
+	if f.Offset < 0 {
+		return nil, fmt.Errorf("list runs: offset must be >= 0")
+	}
+	q := rundb.New(r.pool)
+	rows, err := q.ListRuns(ctx, rundb.ListRunsParams{
+		Repo:           f.Repo,
+		WorkflowID:     f.WorkflowID,
+		State:          f.State,
+		PullRequestUrl: f.PullRequestURL,
+		TriggerRef:     f.TriggerRef,
+		RunnerKind:     f.RunnerKind,
+		DecomposedFrom: f.DecomposedFrom,
+		ParentRunID:    f.ParentRunID,
+		AccountID:      accountIDArg(f.AccountID),
+		Lim:            int32(f.Limit),
+		Off:            int32(f.Offset),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list runs: %w", err)
+	}
+	out := make([]*Run, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToRun(row))
+	}
+	return out, nil
+}
+
+func (r *postgresRepo) TransitionRun(ctx context.Context, id uuid.UUID, to State) (*Run, error) {
+	var result *Run
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		q := rundb.New(tx)
+		current, err := q.LockRunForUpdate(ctx, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock run: %w", err)
+		}
+		from := State(current.State)
+		if from == to {
+			result = rowToRun(current)
+			return nil
+		}
+		if !ValidRunTransition(from, to) {
+			return InvalidTransitionError{Kind: "run", From: string(from), To: string(to)}
+		}
+		updated, err := q.UpdateRunState(ctx, rundb.UpdateRunStateParams{
+			ID:    id,
+			State: string(to),
+		})
+		if err != nil {
+			return fmt.Errorf("update run state: %w", err)
+		}
+		result = rowToRun(updated)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// RetryRun is the explicit run-level reopen out of a terminal state
+// (#698). Gated by ValidRunRetryTransition (today only failed →
+// running), it reuses the plain UpdateRunState query: a run row
+// carries no failure metadata to clear (FailureCategory/FailureReason
+// live only on stages), so no dedicated clearing query — and thus no
+// sqlc regeneration — is required. Same FOR UPDATE locking as
+// TransitionRun so a concurrent transition can't race the reopen.
+func (r *postgresRepo) RetryRun(ctx context.Context, id uuid.UUID, to State) (*Run, error) {
+	var result *Run
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		q := rundb.New(tx)
+		current, err := q.LockRunForUpdate(ctx, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock run: %w", err)
+		}
+		from := State(current.State)
+		if !ValidRunRetryTransition(from, to) {
+			return InvalidTransitionError{Kind: "run", From: string(from), To: string(to)}
+		}
+		updated, err := q.UpdateRunState(ctx, rundb.UpdateRunStateParams{
+			ID:    id,
+			State: string(to),
+		})
+		if err != nil {
+			return fmt.Errorf("update run state: %w", err)
+		}
+		result = rowToRun(updated)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ResolveRunnerKind reconciles a runner self-report (carried in the SIGNED
+// trace-bundle manifest, #1346 / ADR-045) against the run's persisted
+// runner_kind, under a FOR UPDATE row lock so two concurrent uploads can't
+// race the lock decision. The contract (see RunnerKindResolution):
+//
+//   - observed empty or not a ValidRunnerKind → no-op zero result (an
+//     unrecognized report never persists; the create-time hint stands).
+//   - run not yet resolved → LOCK it: UpdateRunnerKind(observed),
+//     runner_kind_resolved=true. Changed iff observed != prior hint.
+//   - already resolved, observed == locked → no-op (re-affirmation; a
+//     second stage's bundle reports the same channel).
+//   - already resolved, observed != locked → MISMATCH: leave the row
+//     UNCHANGED (warn, never silently flip) and report Mismatch so the
+//     caller emits the runner_kind_mismatch guardrail audit.
+//
+// Not part of the run.Repository interface: the trace handler consumes it
+// through an optional capability assertion (best-effort, like AddRunCost /
+// ParkScopeCompletenessAndAppend), so the many hand-rolled test fakes that
+// don't reconcile runner_kind need no stub.
+func (r *postgresRepo) ResolveRunnerKind(ctx context.Context, runID uuid.UUID, observed string) (RunnerKindResolution, error) {
+	if observed == "" {
+		return RunnerKindResolution{}, nil
+	}
+	if _, ok := ValidRunnerKinds[observed]; !ok {
+		return RunnerKindResolution{}, nil
+	}
+	var result RunnerKindResolution
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		q := rundb.New(tx)
+		current, err := q.LockRunForUpdate(ctx, runID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock run: %w", err)
+		}
+		prior := current.RunnerKind
+		if current.RunnerKindResolved {
+			if prior == observed {
+				// Re-affirmation: already locked to the same channel.
+				result = RunnerKindResolution{Locked: prior, Observed: observed, Prior: prior}
+				return nil
+			}
+			// Disagreement with the locked kind: do NOT mutate.
+			result = RunnerKindResolution{Mismatch: true, Locked: prior, Observed: observed, Prior: prior}
+			return nil
+		}
+		// First report: lock runner_kind to the observed channel.
+		updated, err := q.UpdateRunnerKind(ctx, rundb.UpdateRunnerKindParams{
+			ID:         runID,
+			RunnerKind: observed,
+		})
+		if err != nil {
+			return fmt.Errorf("update runner_kind: %w", err)
+		}
+		result = RunnerKindResolution{
+			Locked:   updated.RunnerKind,
+			Changed:  prior != observed,
+			Observed: observed,
+			Prior:    prior,
+		}
+		return nil
+	})
+	if err != nil {
+		return RunnerKindResolution{}, err
+	}
+	return result, nil
+}
+
+// --- Stage methods ---
+
+func (r *postgresRepo) SetRunPullRequestURL(ctx context.Context, id uuid.UUID, url string) (*Run, error) {
+	if url == "" {
+		return nil, fmt.Errorf("set run pull_request_url: url required")
+	}
+	q := rundb.New(r.pool)
+	row, err := q.SetRunPullRequestURL(ctx, rundb.SetRunPullRequestURLParams{
+		ID:             id,
+		PullRequestUrl: &url,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("set run pull_request_url: %w", err)
+	}
+	return rowToRun(row), nil
+}
+
+// AddRunCost accumulates the estimated per-run cost rollup (#649) and
+// pins the resolved model id. deltaUSD is added to the running total;
+// resolvedModel is last-write-wins, skipped when empty so a model-less
+// bundle doesn't clobber a prior pin. Returns ErrNotFound when the run
+// doesn't exist.
+//
+// Not part of the run.Repository interface: the trace handler consumes
+// it through an optional capability assertion (best-effort, like the
+// rest of that handler), so test fakes that don't roll cost need no
+// stub.
+func (r *postgresRepo) AddRunCost(ctx context.Context, id uuid.UUID, deltaUSD float64, resolvedModel string) (*Run, error) {
+	q := rundb.New(r.pool)
+	row, err := q.AddRunCost(ctx, rundb.AddRunCostParams{
+		ID:            id,
+		DeltaUsd:      deltaUSD,
+		ResolvedModel: resolvedModel,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("add run cost: %w", err)
+	}
+	return rowToRun(row), nil
+}
+
+// SumWorkflowCostInRange sums runs.cost_usd_total across every run of
+// one workflow in a repo whose created_at falls in the half-open
+// calendar period [from, to) (ADR-030 advisory budgets, #688). The
+// trace handler calls this to total a workflow's period spend before
+// evaluating it against an advisory budget ceiling. Returns 0 (not an
+// error) when no runs match the window.
+//
+// Like AddRunCost, NOT part of the run.Repository interface: the trace
+// handler consumes it through an optional capability assertion
+// (best-effort), so test fakes that don't sum cost need no stub.
+func (r *postgresRepo) SumWorkflowCostInRange(ctx context.Context, repo, workflowID string, from, to time.Time) (float64, error) {
+	q := rundb.New(r.pool)
+	total, err := q.SumWorkflowCostInRange(ctx, rundb.SumWorkflowCostInRangeParams{
+		Repo:        repo,
+		WorkflowID:  workflowID,
+		CreatedAt:   pgtype.Timestamptz{Time: from, Valid: true},
+		CreatedAt_2: pgtype.Timestamptz{Time: to, Valid: true},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("sum workflow cost in range: %w", err)
+	}
+	return total, nil
+}
+
+func (r *postgresRepo) CreateStage(ctx context.Context, p CreateStageParams) (*Stage, error) {
+	q := rundb.New(r.pool)
+
+	var gateType *string
+	var approversBytes []byte
+	if p.Gate != nil {
+		k := string(p.Gate.Kind)
+		gateType = &k
+		if p.Gate.Approvers != nil {
+			b, err := json.Marshal(p.Gate.Approvers)
+			if err != nil {
+				return nil, fmt.Errorf("marshal gate approvers: %w", err)
+			}
+			approversBytes = b
+		}
+	}
+
+	row, err := q.CreateStage(ctx, rundb.CreateStageParams{
+		ID:               uuid.New(),
+		RunID:            p.RunID,
+		Sequence:         int32(p.Sequence),
+		StageType:        string(p.Type),
+		ExecutorKind:     string(p.ExecutorKind),
+		ExecutorRef:      p.ExecutorRef,
+		State:            string(StageStatePending),
+		GateSla:          p.GateSLA,
+		RequiresApproval: p.RequiresApproval,
+		GateType:         gateType,
+		GateApprovers:    approversBytes,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create stage: %w", err)
+	}
+	return rowToStage(row), nil
+}
+
+func (r *postgresRepo) GetStage(ctx context.Context, id uuid.UUID) (*Stage, error) {
+	q := rundb.New(r.pool)
+	row, err := q.GetStage(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get stage: %w", err)
+	}
+	return rowToStage(row), nil
+}
+
+func (r *postgresRepo) ListStagesForRun(ctx context.Context, runID uuid.UUID) ([]*Stage, error) {
+	q := rundb.New(r.pool)
+	rows, err := q.ListStagesForRun(ctx, runID)
+	if err != nil {
+		return nil, fmt.Errorf("list stages: %w", err)
+	}
+	out := make([]*Stage, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToStage(row))
+	}
+	return out, nil
+}
+
+func (r *postgresRepo) ListStagesAwaitingApproval(ctx context.Context) ([]*Stage, error) {
+	q := rundb.New(r.pool)
+	rows, err := q.ListStagesAwaitingApproval(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list stages awaiting approval: %w", err)
+	}
+	out := make([]*Stage, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToStage(row))
+	}
+	return out, nil
+}
+
+func (r *postgresRepo) ListReviewStagesAwaitingApproval(ctx context.Context) ([]*Stage, error) {
+	q := rundb.New(r.pool)
+	rows, err := q.ListReviewStagesAwaitingApproval(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list review stages awaiting approval: %w", err)
+	}
+	out := make([]*Stage, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToStage(row))
+	}
+	return out, nil
+}
+
+func (r *postgresRepo) ListStagesDispatched(ctx context.Context) ([]*Stage, error) {
+	q := rundb.New(r.pool)
+	rows, err := q.ListStagesDispatched(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list stages dispatched: %w", err)
+	}
+	out := make([]*Stage, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToStage(row))
+	}
+	return out, nil
+}
+
+func (r *postgresRepo) ListDeployStagesAwaitingDeployment(ctx context.Context) ([]*Stage, error) {
+	q := rundb.New(r.pool)
+	rows, err := q.ListDeployStagesAwaitingDeployment(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list deploy stages awaiting deployment: %w", err)
+	}
+	out := make([]*Stage, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToStage(row))
+	}
+	return out, nil
+}
+
+func (r *postgresRepo) ListDeployStagesRollbackPending(ctx context.Context) ([]*Stage, error) {
+	q := rundb.New(r.pool)
+	rows, err := q.ListDeployStagesRollbackPending(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list deploy stages rollback pending: %w", err)
+	}
+	out := make([]*Stage, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToStage(row))
+	}
+	return out, nil
+}
+
+func (r *postgresRepo) ListStagesAwaitingChildren(ctx context.Context) ([]*Stage, error) {
+	q := rundb.New(r.pool)
+	rows, err := q.ListStagesAwaitingChildren(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list stages awaiting children: %w", err)
+	}
+	out := make([]*Stage, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToStage(row))
+	}
+	return out, nil
+}
+
+func (r *postgresRepo) TransitionStage(ctx context.Context, id uuid.UUID, to StageState, completion *StageCompletion) (*Stage, error) {
+	return r.transitionStage(ctx, id, to, completion, nil)
+}
+
+// TransitionStageFrom is the compare-and-swap sibling of TransitionStage
+// (StageCASTransitioner): it applies the move ONLY when the stage's
+// row-locked current state still equals `from`. Because the comparison
+// happens inside the same transaction that holds the LockStageForUpdate
+// row lock, the check-and-transition is atomic — a concurrent writer that
+// flipped the stage after the caller's load cannot slip a stale-premise
+// transition through. A mismatch returns StageStateChangedError and
+// mutates nothing. run.FailStage consumes this to refuse a fan-in park (or
+// any other flip) landing mid-flight instead of destroying it.
+func (r *postgresRepo) TransitionStageFrom(ctx context.Context, id uuid.UUID, from, to StageState, completion *StageCompletion) (*Stage, error) {
+	return r.transitionStage(ctx, id, to, completion, &from)
+}
+
+// transitionStage is the shared body of TransitionStage (expectedFrom
+// nil — byte-identical to the pre-refactor behavior) and
+// TransitionStageFrom (expectedFrom non-nil — a compare-and-swap under the
+// row lock). Every downstream step (same-state short-circuit, completion
+// validation, started_at/ended_at stamping, override-table union) is
+// shared, not duplicated.
+func (r *postgresRepo) transitionStage(ctx context.Context, id uuid.UUID, to StageState, completion *StageCompletion, expectedFrom *StageState) (*Stage, error) {
+	if to == StageStateFailed && (completion == nil || completion.FailureCategory == nil) {
+		return nil, errors.New("transition to failed requires StageCompletion with FailureCategory")
+	}
+	if to != StageStateFailed && completion != nil && completion.FailureCategory != nil {
+		return nil, errors.New("FailureCategory only valid when transitioning to failed")
+	}
+
+	now := time.Now().UTC()
+
+	var result *Stage
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		q := rundb.New(tx)
+		current, err := q.LockStageForUpdate(ctx, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock stage: %w", err)
+		}
+		from := StageState(current.State)
+		// Compare-and-swap: when the caller pinned an expected from-state
+		// (TransitionStageFrom), refuse atomically under the row lock if the
+		// current state has drifted since the caller's load. Checked BEFORE
+		// the same-state short-circuit so an already-flipped stage (e.g. a
+		// stage another writer already failed or parked) surfaces as a typed
+		// StageStateChangedError rather than a silent idempotent success.
+		if expectedFrom != nil && from != *expectedFrom {
+			return StageStateChangedError{StageID: id, Expected: *expectedFrom, Actual: from}
+		}
+		if from == to {
+			result = rowToStage(current)
+			return nil
+		}
+		// The fix-up re-open (awaiting_approval → pending, #762) is an
+		// explicit override off the normal machine: admit it here in
+		// addition to the ordinary transitions so run.FixupStage can
+		// reuse this method without a dedicated repo verb. The fix-up
+		// RECOVERY edges (failed → succeeded/awaiting_approval, review
+		// pending → awaiting_approval, #788) are admitted the same way so
+		// run.RestoreFixupStage can restore the review gate on a failed
+		// fix-up re-dispatch. The plan-revise re-open (awaiting_approval →
+		// pending for a plan stage, #1099) is admitted the same way via
+		// ValidStageReviseTransition so run.RevisePlanStage can re-open a
+		// parked plan stage in place. The domain gates in run.FixupStage /
+		// run.RestoreFixupStage / run.RevisePlanStage are the real guards;
+		// ordinary callers never compute these edges by accident. Note
+		// `failed → succeeded` is admissible ONLY through the recovery
+		// table — it must never leak into the ordinary path, where it would
+		// fake success.
+		if !ValidStageTransition(from, to) &&
+			!ValidStageFixupTransition(from, to) &&
+			!ValidStageFixupRecoveryTransition(from, to) &&
+			!ValidStageReviseTransition(from, to) {
+			return InvalidTransitionError{Kind: "stage", From: string(from), To: string(to)}
+		}
+
+		params := rundb.UpdateStageStateParams{
+			ID:    id,
+			State: string(to),
+		}
+		// Stamp started_at the first time we leave Pending/Dispatched.
+		if to == StageStateRunning && !current.StartedAt.Valid {
+			params.StartedAt = pgtype.Timestamptz{Time: now, Valid: true}
+		}
+		// Stamp ended_at when entering a terminal state.
+		if to.IsTerminal() {
+			params.EndedAt = pgtype.Timestamptz{Time: now, Valid: true}
+		}
+		if completion != nil {
+			if completion.FailureCategory != nil {
+				cat := string(*completion.FailureCategory)
+				params.FailureCategory = &cat
+			}
+			if completion.FailureReason != nil {
+				params.FailureReason = completion.FailureReason
+			}
+		}
+
+		updated, err := q.UpdateStageState(ctx, params)
+		if err != nil {
+			return fmt.Errorf("update stage state: %w", err)
+		}
+		result = rowToStage(updated)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ResumeAwaitingInputAndAppend atomically re-opens a parked plan stage
+// (awaiting_input → pending) AND appends the clarification_answered
+// audit entry in ONE pgx transaction (#1090). It closes the
+// append-after-transition gap in the clarification answer-and-resume
+// seam: if the audit append fails, the closure returns an error so
+// BeginFunc rolls the whole transaction back and the stage stays at
+// awaiting_input (re-answerable), instead of being left pending with no
+// persisted answer.
+//
+// The compare-and-set under the stage row lock is the single-winner
+// gate for a double-submit: a concurrent caller that arrives after the
+// stage left awaiting_input observes current.State != awaiting_input,
+// gets won=false (nil error), and never appends an orphaned audit
+// entry. The winning caller gets won=true and the updated stage.
+//
+// Both repos are constructed from the same *pgxpool.Pool, so a single
+// transaction spans the stages and audit_entries tables. Lock order is
+// stage-row then run-row (audit.AppendChainedTx locks the run); no
+// other path holds the run lock while waiting on a stage lock, so no
+// deadlock is introduced.
+//
+// This is an OPTIONAL capability on the concrete postgres repo (not on
+// the Repository interface): the clarification handler type-asserts it
+// and falls back to the two-step path for in-memory fakes.
+func (r *postgresRepo) ResumeAwaitingInputAndAppend(ctx context.Context, stageID uuid.UUID, p audit.ChainAppendParams) (*Stage, bool, error) {
+	var result *Stage
+	won := false
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		q := rundb.New(tx)
+		current, err := q.LockStageForUpdate(ctx, stageID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock stage: %w", err)
+		}
+		// Compare-and-set: only the caller that observes the stage still
+		// parked moves it. A loser of a double-submit commits a no-op
+		// (won stays false) and writes no audit entry.
+		if StageState(current.State) != StageStateAwaitingInput {
+			result = rowToStage(current)
+			return nil
+		}
+
+		// pending is non-terminal and not Running, so neither started_at
+		// nor ended_at is stamped — mirrors TransitionStage's handling of
+		// this target.
+		updated, err := q.UpdateStageState(ctx, rundb.UpdateStageStateParams{
+			ID:    stageID,
+			State: string(StageStatePending),
+		})
+		if err != nil {
+			return fmt.Errorf("update stage state: %w", err)
+		}
+
+		// Append the clarification_answered entry in the SAME tx. Any
+		// error here aborts the closure so BeginFunc rolls back the
+		// transition too — the stage stays awaiting_input.
+		if _, err := audit.AppendChainedTx(ctx, tx, p); err != nil {
+			return err
+		}
+
+		result = rowToStage(updated)
+		won = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return result, won, nil
+}
+
+// ParkScopeCompletenessAndAppend atomically parks an implement stage for
+// an operator scope-completeness decision (#1231): it transitions the
+// stage running → awaiting_scope_decision, writes the held-commit
+// ScopeCompletenessPark payload, AND appends the scope_completeness_parked
+// audit entry in ONE pgx transaction. If the audit append fails the
+// closure returns an error so BeginFunc rolls the whole transaction back
+// and the stage stays running (the runner's report can be retried),
+// mirroring ResumeAwaitingInputAndAppend's append-after-transition gap
+// close (#1090).
+//
+// The compare-and-set under the stage row lock is the single-winner gate
+// for a duplicate runner delivery: a caller that arrives after the stage
+// already left running observes current.State != running, gets won=false
+// (nil error), and never appends an orphaned audit entry. The winning
+// caller gets won=true and the parked stage.
+//
+// This is an OPTIONAL capability on the concrete postgres repo (not on
+// the Repository interface): the pull-request park handler type-asserts
+// it and falls back to a two-step path for in-memory fakes.
+func (r *postgresRepo) ParkScopeCompletenessAndAppend(ctx context.Context, stageID uuid.UUID, park ScopeCompletenessPark, p audit.ChainAppendParams) (*Stage, bool, error) {
+	payload, err := json.Marshal(park)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal scope completeness park: %w", err)
+	}
+	var result *Stage
+	won := false
+	err = pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		q := rundb.New(tx)
+		current, err := q.LockStageForUpdate(ctx, stageID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock stage: %w", err)
+		}
+		from := StageState(current.State)
+		// Compare-and-set: only the caller that observes the stage still
+		// running parks it. A loser of a duplicate delivery commits a
+		// no-op (won stays false) and writes no audit entry.
+		if from != StageStateRunning {
+			result = rowToStage(current)
+			return nil
+		}
+		if !ValidStageTransition(from, StageStateAwaitingScopeDecision) {
+			return InvalidTransitionError{Kind: "stage", From: string(from), To: string(StageStateAwaitingScopeDecision)}
+		}
+
+		// awaiting_scope_decision is non-terminal and not Running, so
+		// neither started_at nor ended_at is stamped — mirrors
+		// TransitionStage's handling of a non-terminal target.
+		updated, err := q.ParkScopeCompleteness(ctx, rundb.ParkScopeCompletenessParams{
+			ID:                    stageID,
+			State:                 string(StageStateAwaitingScopeDecision),
+			ScopeCompletenessPark: payload,
+		})
+		if err != nil {
+			return fmt.Errorf("park scope completeness: %w", err)
+		}
+
+		// Append the scope_completeness_parked entry in the SAME tx. Any
+		// error here aborts the closure so BeginFunc rolls back the park
+		// too — the stage stays running.
+		if _, err := audit.AppendChainedTx(ctx, tx, p); err != nil {
+			return err
+		}
+
+		result = rowToStage(updated)
+		won = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return result, won, nil
+}
+
+// RetryStage is the explicit override out of a terminal state. The
+// failure_category, failure_reason, and ended_at fields are
+// cleared; the updated_at trigger fires on the row update so any
+// timer keyed off it (notably the SLA ticker) restarts.
+func (r *postgresRepo) RetryStage(ctx context.Context, id uuid.UUID, to StageState) (*Stage, error) {
+	var result *Stage
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		q := rundb.New(tx)
+		current, err := q.LockStageForUpdate(ctx, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock stage: %w", err)
+		}
+		from := StageState(current.State)
+		if !ValidStageRetryTransition(from, to) {
+			return InvalidTransitionError{Kind: "stage", From: string(from), To: string(to)}
+		}
+
+		// RetryStageState atomically clears failure_category,
+		// failure_reason, ended_at and increments self_retry_count.
+		updated, err := q.RetryStageState(ctx, rundb.RetryStageStateParams{
+			ID:    id,
+			State: string(to),
+		})
+		if err != nil {
+			return fmt.Errorf("retry stage state: %w", err)
+		}
+		result = rowToStage(updated)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// --- Conversions between DB and domain types ---
+
+func rowToRun(r rundb.Run) *Run {
+	out := &Run{
+		ID:                 r.ID,
+		Repo:               r.Repo,
+		WorkflowID:         r.WorkflowID,
+		WorkflowSHA:        r.WorkflowSha,
+		TriggerSource:      TriggerSource(r.TriggerSource),
+		TriggerRef:         r.TriggerRef,
+		InstallationID:     r.InstallationID,
+		IdempotencyKey:     r.IdempotencyKey,
+		ParentRunID:        r.ParentRunID,
+		PullRequestURL:     r.PullRequestUrl,
+		WorkflowSpec:       r.WorkflowSpec,
+		RetryAttempt:       int(r.RetryAttempt),
+		MaxRetriesSnapshot: int(r.MaxRetriesSnapshot),
+		RunnerKind:         r.RunnerKind,
+		RunnerKindResolved: r.RunnerKindResolved,
+		State:              State(r.State),
+		CreatedAt:          r.CreatedAt.Time,
+		UpdatedAt:          r.UpdatedAt.Time,
+	}
+	// JSONB → struct. Empty bytes means the column is NULL — the
+	// run pre-dates the snapshot wiring or skipped protection
+	// lookup (CLI / UI path). We tolerate a malformed payload by
+	// dropping the field rather than failing the read; the postgres
+	// adapter is on the request hot path and a corrupt snapshot
+	// shouldn't 500 every run-detail page. The audit log is the
+	// source of truth on what was captured at run-create.
+	if len(r.RequiredChecksSnapshot) > 0 {
+		var snap RequiredChecksSnapshot
+		if err := json.Unmarshal(r.RequiredChecksSnapshot, &snap); err == nil {
+			out.RequiredChecksSnapshot = &snap
+		}
+	}
+	// Same tolerance posture as RequiredChecksSnapshot: drop a
+	// corrupt blob rather than 500 the run-detail page. The audit
+	// log records what was captured at run-create.
+	if len(r.IssueContext) > 0 {
+		var ic IssueContext
+		if err := json.Unmarshal(r.IssueContext, &ic); err == nil {
+			out.IssueContext = &ic
+		}
+	}
+	out.DecomposedFrom = r.DecomposedFrom
+	out.UpstreamRunID = r.UpstreamRunID
+	// NULL account_id → "" (untenanted); a set value → its UUID string
+	// (ADR-057 / E44.5). GetRun / ListRuns select the column; the other
+	// Run-returning queries leave rundb.Run.AccountID nil, which maps to ""
+	// here — those paths don't consume the account so the zero value is safe.
+	if r.AccountID != nil {
+		out.AccountID = r.AccountID.String()
+	}
+	out.CostUSDTotal = r.CostUsdTotal
+	out.ResolvedModel = r.ResolvedModel
+	out.Drive = r.Drive
+	out.SliceIndex = int32PtrToIntPtr(r.SliceIndex)
+	return out
+}
+
+// intPtrToInt32Ptr / int32PtrToIntPtr bridge the run domain's *int
+// SliceIndex (E24.1 / #1141) and the sqlc-generated *int32 column. nil
+// (non-decomposed run) round-trips to nil; a value round-trips
+// unchanged — a slice index never approaches int32 range, so the
+// narrowing conversion is lossless in practice.
+// accountIDArg maps a ListRunsFilter.AccountID (empty = no constraint,
+// else an account UUID string) to the nullable *uuid.UUID the sqlc filter
+// takes (ADR-057 / E44.5). A malformed non-empty value maps to nil (no
+// constraint) rather than erroring — the handler validates the account
+// source (the caller's resolved Identity.AccountID), so this is defensive.
+func accountIDArg(s string) *uuid.UUID {
+	if s == "" {
+		return nil
+	}
+	id, err := uuid.Parse(s)
+	if err != nil {
+		return nil
+	}
+	return &id
+}
+
+func intPtrToInt32Ptr(v *int) *int32 {
+	if v == nil {
+		return nil
+	}
+	n := int32(*v)
+	return &n
+}
+
+func int32PtrToIntPtr(v *int32) *int {
+	if v == nil {
+		return nil
+	}
+	n := int(*v)
+	return &n
+}
+
+func rowToStage(s rundb.Stage) *Stage {
+	out := &Stage{
+		ID:               s.ID,
+		RunID:            s.RunID,
+		Sequence:         int(s.Sequence),
+		Type:             StageType(s.StageType),
+		ExecutorKind:     ExecutorKind(s.ExecutorKind),
+		ExecutorRef:      s.ExecutorRef,
+		State:            StageState(s.State),
+		FailureReason:    s.FailureReason,
+		GateSLA:          s.GateSla,
+		RequiresApproval: s.RequiresApproval,
+		SelfRetryCount:   int(s.SelfRetryCount),
+		CreatedAt:        s.CreatedAt.Time,
+		UpdatedAt:        s.UpdatedAt.Time,
+	}
+	if s.StartedAt.Valid {
+		t := s.StartedAt.Time
+		out.StartedAt = &t
+	}
+	if s.EndedAt.Valid {
+		t := s.EndedAt.Time
+		out.EndedAt = &t
+	}
+	if s.FailureCategory != nil {
+		fc := FailureCategory(*s.FailureCategory)
+		out.FailureCategory = &fc
+	}
+	if s.GateType != nil {
+		// Pre-#213 rows have NULL gate_type; nil Gate is the right
+		// projection in that case (mirror dispatcher's logic that
+		// only writes Gate when the spec defines one). The
+		// gate_blocking_checks column was dropped in migration 0018
+		// (#254).
+		gate := &Gate{
+			Kind: GateKind(*s.GateType),
+		}
+		if len(s.GateApprovers) > 0 {
+			var ap GateApprovers
+			// Persist failure shouldn't crash the read path — drop the
+			// approvers payload and keep the rest. The DB-side write
+			// went through json.Marshal so this should never trigger
+			// in practice.
+			if err := json.Unmarshal(s.GateApprovers, &ap); err == nil {
+				gate.Approvers = &ap
+			}
+		}
+		out.Gate = gate
+	}
+	// JSONB → struct. Empty bytes means the column is NULL — the stage is
+	// not parked for a scope-completeness decision (#1231). Same tolerance
+	// posture as the gate/snapshot reads above: drop a corrupt blob rather
+	// than 500 the read path; the audit log is the source of truth on what
+	// was parked.
+	if len(s.ScopeCompletenessPark) > 0 {
+		var park ScopeCompletenessPark
+		if err := json.Unmarshal(s.ScopeCompletenessPark, &park); err == nil {
+			out.ScopeCompletenessPark = &park
+		}
+	}
+	return out
+}
+
+// Compile-time check that postgresRepo implements Repository.
+var _ Repository = (*postgresRepo)(nil)
+
+// pgxQueries is unused at the type level today; keeping it ensures
+// future tx-scoped helpers can declare the right interface without
+// importing rundb.
+var _ pgxQueries = rundb.DBTX(nil)

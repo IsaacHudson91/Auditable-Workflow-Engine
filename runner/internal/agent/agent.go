@@ -1,0 +1,316 @@
+// Package agent defines the abstraction the runner uses to invoke a
+// coding agent (Claude Code in v0; pluggable for v1+) and capture
+// its execution as an ordered stream of trace events.
+//
+// The runner is agent-agnostic: it speaks this package's Invoker
+// interface and never imports Claude Code internals directly. The
+// concrete adapter for Claude Code lives in
+// runner/internal/agent/claudecode.
+//
+// Trace event vocabulary aligns with docs/ARCHITECTURE.md §5.3. The
+// bundling step (E5.3) consumes Result.Events to produce the signed
+// trace bundle that ships to the backend.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"time"
+)
+
+// Invocation is everything an Invoker needs for a single stage run.
+// The runner constructs this from the workflow spec, the stage
+// definition, and the resolved inputs (issue body, prior-stage
+// artifact, etc.).
+type Invocation struct {
+	// RunID and Stage are carried through so trace events can be
+	// tagged and correlated server-side.
+	RunID string
+	Stage string
+
+	// Prompt is the constructed text the runner hands the agent.
+	// Construction lives outside this package — by the time the
+	// Invoker sees the prompt, every variable is already
+	// substituted.
+	Prompt string
+
+	// WorkingDir is the customer's checked-out repo. The agent runs
+	// with this as its CWD; relative paths in tool calls resolve
+	// here. The agent must NOT escape this directory; enforcement
+	// is via OS sandboxing in v0.x, not v0.
+	WorkingDir string
+
+	// Budget bounds the agent's resource consumption. Zero values
+	// mean "no limit from this layer" — the runner sets sensible
+	// defaults; the workflow spec can override them per stage.
+	Budget Budget
+
+	// BaseEnv, when non-nil, REPLACES the os.Environ() seed for the
+	// child process env: adapters seed cmd.Env from exactly these
+	// "KEY=value" entries instead of inheriting the runner's full
+	// environment. The API-key overlay and the Env overlays below
+	// still apply on top, in the existing order, so the model key
+	// keeps working. A NIL BaseEnv preserves today's
+	// inherit-parent-env behavior byte-for-byte; a non-nil EMPTY
+	// slice means "start from an empty env" — the default-deny
+	// posture. Used by the acceptance stage (ADR-050 / #1535) to
+	// hand the agent the minimized runner/internal/acceptenv set
+	// instead of the full runner env. It applies only at the seed
+	// point: a Cmd builder that pre-sets a non-nil cmd.Env (the
+	// test seam) keeps its env, exactly as with the os.Environ()
+	// seed today. Adapters must not mutate the slice.
+	BaseEnv []string
+
+	// Env carries additional environment variables to layer onto
+	// the child process. The harness seeds the child env from
+	// os.Environ() (or BaseEnv when non-nil) first, then overlays
+	// these; later keys win. Used by the runner (E19.8 / #348) to
+	// pass the MCP token + backend URL so the agent can call the
+	// Fishhawk MCP server mid-execution. Empty / nil is fine — the
+	// child inherits the seed env unchanged.
+	Env map[string]string
+
+	// Model is the resolved implement model id the backend chose via the
+	// implement-model resolution ladder (#1013), carried on the prompt
+	// response and threaded here by the runner. A non-empty value is passed to
+	// the agent CLI as its model-override flag (`--model <Model>`); an EMPTY
+	// value (the common case — no plan recommendation, no spec executor.model,
+	// no operator override, no deployment default) appends NO flag, so the
+	// adapter spawns the agent on its built-in default exactly as today,
+	// byte-for-byte. Adapters MUST treat empty as "omit the flag".
+	Model string
+
+	// JSONSchema is an optional structured-output schema (#1325): the verbatim
+	// JSON Schema text the agent's terminal output must conform to. When
+	// non-empty the claudecode adapter passes it to the CLI's --json-schema
+	// flag, which constrains the model's structured_output object and surfaces
+	// it on Result.StructuredOutput. The runner populates this ONLY for the
+	// plan stage (with a CLI-subset-compatible derivation of the standard_v1
+	// schema) so a schema-invalid plan SHAPE becomes (near-)impossible rather
+	// than the auto-retried norm. An EMPTY value appends NO flag, so the spawn
+	// is byte-identical to today's behavior — the feature is gated entirely on
+	// this field being non-empty. Honored only by the claudecode backend; a
+	// documented graceful no-op on any other backend (the field is ignored and
+	// StructuredOutput stays nil).
+	JSONSchema string
+
+	// ProgressSink receives single-line JSON stage_progress
+	// heartbeats emitted at a fixed cadence during the invocation
+	// (#580). Each line is a complete `{"event":"stage_progress",...}`
+	// JSON object terminated by '\n' carrying coarse, structural
+	// liveness metadata (elapsed seconds, turn count, tokens-so-far,
+	// last event kind) — never agent payload text, so it has no
+	// redaction exposure. The runner wires this to its logSink (the
+	// structured stderr stream the fishhawk-mcp relay forwards as
+	// progress notifications). Heartbeats are written ONLY here, never
+	// appended to Result.Events, so the signed trace bundle is
+	// unchanged. A nil ProgressSink disables heartbeats entirely
+	// (zero writes), preserving the pre-#580 behavior and tests.
+	ProgressSink io.Writer
+}
+
+// Budget caps an agent invocation. Per MVP_SPEC §4.2 (`budget`
+// block) v0 budgets are advisory. The harness enforces them anyway:
+// a hard cap is more useful than a polite warning when it's burning
+// money.
+type Budget struct {
+	// MaxTokens is the cap on total tokens (input + output)
+	// reported by the agent. The harness terminates the agent
+	// when it exceeds the cap.
+	MaxTokens int
+
+	// Timeout is the wall-clock cap on the invocation.
+	Timeout time.Duration
+}
+
+// Result is what the harness produces for a single Invoke call.
+// OK distinguishes clean completion from any kind of failure;
+// FailureCategory maps to MVP_SPEC §6 (always 'A' — agent failure —
+// for anything originating in this package).
+type Result struct {
+	OK              bool
+	FailureCategory string
+	FailureReason   string
+
+	// Events is the captured trace, in order. The first event is
+	// always kind=invocation_start; the last is invocation_end.
+	// Bundling (E5.3) wraps these with manifest/trailer events.
+	Events []Event
+
+	// TokensUsed is the agent-reported token total when known
+	// (Claude Code emits a final result event with usage). Zero
+	// when the agent didn't report or didn't get that far.
+	TokensUsed int
+
+	// InputTokens and OutputTokens split TokensUsed into the
+	// prompt-side and completion-side counts the agent reported.
+	// They feed the GenAI-semconv observability spans
+	// (gen_ai.usage.input_tokens / output_tokens) and the backend
+	// cost rollup, which prices input and output at different rates.
+	// Both are cumulative across in-driver retries, exactly like
+	// TokensUsed, so cost stays honest when a retry doubles spend.
+	// Zero when the agent didn't report usage — reporting token usage
+	// is part of the Invoker contract (see Invoker), and the backend
+	// records a 0/0 split downstream as known_usage=false rather than a
+	// silent $0 (#682). claudecode, the sole current backend, always
+	// populates these from the result event, so it records
+	// known_usage=true.
+	InputTokens  int
+	OutputTokens int
+
+	// CacheReadInputTokens and CacheWriteInputTokens split out the
+	// prompt-cache portions of the input side (ADR-044 / #1349), so the
+	// backend can price cache reads at the family discount and cache
+	// writes at the premium rather than at the flat input rate. They follow
+	// the same cache-exclusive normalization contract as InputTokens:
+	// InputTokens carries FRESH (cache-exclusive) input, CacheReadInputTokens
+	// the cache-served (read) portion, and CacheWriteInputTokens the
+	// cache-creation (write) portion. Both are cumulative across in-driver
+	// retries, exactly like InputTokens/OutputTokens, so cost stays honest
+	// when a retry doubles spend. A backend that cannot surface cache usage
+	// leaves them zero, which the backend prices as no cache — fully
+	// back-compatible (CostWithCache(model, in, 0, 0, out) reduces to the
+	// flat Cost(model, in, out)).
+	CacheReadInputTokens  int
+	CacheWriteInputTokens int
+
+	// Model is the resolved model id the agent reported (the `model`
+	// field on Claude Code's assistant/result events), e.g.
+	// "claude-opus-4-8". Pinned for cost pricing and reproducibility
+	// (G6): the same model id keys pricing.Cost and is recorded on
+	// the run/audit trail. Empty when the agent didn't surface it.
+	Model string
+
+	// APIErrorStatus is the terminal result event's api_error_status when a
+	// 5xx external-API error (e.g. 529 overloaded) killed the invocation with
+	// the agent's in-run retries exhausted; 0 otherwise. It is lifted onto the
+	// Result (paired with agent.ErrExternalAPI) so the runner_completed event
+	// and the operator next_actions hint can name the real upstream cause
+	// instead of flattening it to a generic category-A agent error. Only the
+	// claudecode backend populates this.
+	APIErrorStatus int
+
+	// StructuredOutput is the schema-guaranteed object the agent emitted
+	// when the invocation carried a structured-output schema (#1325): the
+	// raw JSON bytes of the terminal result event's top-level
+	// `structured_output` field. The runner adopts it as the plan artifact
+	// when present. NIL when the invocation carried no JSONSchema, the
+	// backend does not support structured output, or the model did not /
+	// could not conform — which is the documented fallback trigger (the
+	// runner then keeps the agent-written file and runs the
+	// TryCoerce+validate path). Only the claudecode backend ever populates
+	// this.
+	StructuredOutput []byte
+}
+
+// Event is one entry in the captured trace. Kind is the discriminant
+// for Payload's shape; bundling treats Payload as opaque bytes so
+// we can evolve event schemas independently of the trace format.
+type Event struct {
+	Kind      string          `json:"kind"`
+	Timestamp time.Time       `json:"ts"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+}
+
+// Invoker runs an agent and produces a Result. Implementations are
+// agent-specific; the runner wires whichever Invoker matches the
+// workflow stage's `executor.agent` value.
+//
+// Reporting token usage is part of the contract: an implementation
+// that can surface usage MUST populate Result.InputTokens/OutputTokens
+// (and Model). A backend that cannot report usage leaves the token
+// fields zero, and the backend cost rollup records that bundle as
+// known_usage=false at usd=0 rather than a silent $0 (#682). claudecode
+// is the only current backend and always reports usage.
+//
+// Cache usage is OPTIONAL (ADR-044 / #1349): a backend that can surface
+// the prompt-cache split SHOULD populate
+// Result.CacheReadInputTokens/CacheWriteInputTokens (with InputTokens
+// normalized to the cache-exclusive fresh portion); a backend that cannot
+// leaves them zero, which the backend prices as no cache — fully
+// back-compatible with the flat input rate.
+type Invoker interface {
+	Invoke(ctx context.Context, inv Invocation) (Result, error)
+}
+
+// Errors callers may want to switch on. All concrete failures wrap
+// one of these.
+var (
+	ErrAgentFailed    = errors.New("agent: agent failed")
+	ErrBudgetExceeded = errors.New("agent: budget exceeded")
+	ErrTimeout        = errors.New("agent: timeout")
+	ErrBinaryNotFound = errors.New("agent: binary not found")
+
+	// ErrAgentThinkingBlock marks the transient interleaved-thinking
+	// API 400 ("thinking/redacted_thinking blocks in the latest
+	// assistant message cannot be modified") that kills long agent
+	// runs at high turn counts. It is a peer sentinel — it does NOT
+	// wrap ErrAgentFailed — so err_class classification stays
+	// unambiguous. Downstream category-A handling keys off
+	// Result.FailureCategory=="A" (still set on this path), not
+	// errors.Is(ErrAgentFailed).
+	ErrAgentThinkingBlock = errors.New("agent: api thinking-block 400")
+
+	// ErrLoopDetected marks a no-progress / duplicate-action loop the
+	// runner aborted: the agent emitted the same tool-call signature N
+	// times in an unbroken consecutive run (see LoopDetector). Like
+	// ErrAgentThinkingBlock it is a peer sentinel and does NOT wrap
+	// ErrAgentFailed, so err_class classification stays unambiguous;
+	// downstream category-A handling keys off Result.FailureCategory=="A"
+	// (still set on this path). Unlike a thinking-block fault a loop is
+	// NOT retried — re-running the same prompt would just loop again — so
+	// it is returned on the first attempt with no in-driver retry.
+	ErrLoopDetected = errors.New("agent: loop detected")
+
+	// ErrExternalAPI marks a terminal external-API error that killed the
+	// agent invocation with the agent's own in-run retries exhausted — a
+	// 5xx api_error_status (e.g. 529 overloaded / 503 / 502 / 500) from
+	// the model provider during an upstream incident, as during the
+	// 2026-07-02 "Elevated errors on Opus 4.8" event. Like
+	// ErrAgentThinkingBlock and ErrLoopDetected it is a peer sentinel and
+	// does NOT wrap ErrAgentFailed, so err_class classification stays
+	// unambiguous; downstream category-A handling keys off
+	// Result.FailureCategory=="A" (still set on this path). The real
+	// status code is carried on Result.APIErrorStatus and embedded in the
+	// stable failure-reason phrase so the operator surface can name it
+	// without trace archaeology.
+	ErrExternalAPI = errors.New("agent: terminal external API error")
+)
+
+// MakePayload marshals v to a json.RawMessage or panics. Helper for
+// adapters; payloads are constructed from typed Go values whose
+// shapes we control, so a marshal failure is a programmer error.
+func MakePayload(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic("agent: payload marshal: " + err.Error())
+	}
+	return b
+}
+
+// AppendEnvOverride returns env with every existing "key=" entry removed
+// and a single "key=value" appended. A subprocess resolves a variable to
+// the FIRST matching "NAME=..." entry in its environment, so a plain
+// append onto os.Environ() would be silently shadowed by an inherited
+// same-named value; stripping the prior entries first guarantees the
+// override actually takes effect (#899). Mirrors the reference helper in
+// backend/internal/codex (#898); shared here by both runner adapters
+// (codex, claudecode) so the strip-then-append logic lives in one place.
+//
+// The result is built into a fresh slice (env[:0:0]) so the caller's
+// backing array is never aliased or mutated — callers pass cmd.Env, which
+// they continue to read after the call.
+func AppendEnvOverride(env []string, key, value string) []string {
+	prefix := key + "="
+	out := env[:0:0]
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+value)
+}

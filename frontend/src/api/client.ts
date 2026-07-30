@@ -1,0 +1,302 @@
+import { getCookie } from '@/lib/cookie';
+import type {
+  ApiError,
+  ApprovalRequest,
+  Artifact,
+  AuditEntry,
+  Campaign,
+  CampaignState,
+  CampaignStatus,
+  PaginatedList,
+  Run,
+  Stage,
+} from './types';
+
+/*
+ * CSRF cookie + header names (mirrors backend/internal/server/csrf.go).
+ * Exported so tests can assert against the constants directly.
+ */
+export const CSRF_COOKIE_NAME = '__Host-csrf';
+export const CSRF_HEADER_NAME = 'X-CSRF-Token';
+
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+/*
+ * Thin fetch wrapper. Same-origin (Vite proxies /v0 → fishhawkd in
+ * dev; in prod the SPA is served by the same backend), so the
+ * fishhawk_session cookie rides along with credentials: 'include'
+ * and we don't pass anything else. ADR-005.
+ *
+ * On non-2xx, throws ApiClientError with the parsed error envelope so
+ * callers can branch on .status (401 → redirect, 404 → not-found UI,
+ * etc.) without re-parsing the body.
+ */
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly body: ApiError | null;
+
+  constructor(status: number, body: ApiError | null, message: string) {
+    super(message);
+    this.name = 'ApiClientError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  // Auto-attach the CSRF token on state-changing methods. The
+  // backend's csrf middleware (E4.6) requires X-CSRF-Token to match
+  // __Host-csrf for cookie-authed requests; bearer-token callers
+  // (CLI, server-to-server) bypass server-side, so missing the
+  // cookie just means we don't add the header. Caller-provided
+  // headers win — letting an explicit override reach the server is
+  // useful in tests.
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (STATE_CHANGING_METHODS.has(method)) {
+    const csrf = getCookie(CSRF_COOKIE_NAME);
+    if (csrf) {
+      headers[CSRF_HEADER_NAME] = csrf;
+    }
+  }
+
+  const res = await fetch(path, {
+    credentials: 'include',
+    ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+  });
+
+  if (!res.ok) {
+    let body: ApiError | null = null;
+    try {
+      body = (await res.json()) as ApiError;
+    } catch {
+      // Non-JSON error body (e.g., plain text from a proxy). Fine.
+    }
+    const msg = body?.message ?? body?.error ?? `request failed: ${res.status}`;
+    throw new ApiClientError(res.status, body, msg);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  listRuns(params?: {
+    limit?: number;
+    cursor?: string;
+    repo?: string;
+    /** Equality filter on run.pull_request_url (#216). */
+    pullRequestURL?: string;
+    /** Equality filter on run.trigger_ref, e.g. "issue:42" (#216). */
+    triggerRef?: string;
+  }): Promise<PaginatedList<Run>> {
+    const q = new URLSearchParams();
+    if (params?.limit) q.set('limit', String(params.limit));
+    if (params?.cursor) q.set('cursor', params.cursor);
+    if (params?.repo) q.set('repo', params.repo);
+    if (params?.pullRequestURL) q.set('pull_request_url', params.pullRequestURL);
+    if (params?.triggerRef) q.set('trigger_ref', params.triggerRef);
+    const qs = q.toString();
+    return request(`/v0/runs${qs ? `?${qs}` : ''}`);
+  },
+
+  getRun(runId: string): Promise<Run> {
+    return request(`/v0/runs/${encodeURIComponent(runId)}`);
+  },
+
+  listRunStages(runId: string): Promise<{ items: Stage[] }> {
+    return request(`/v0/runs/${encodeURIComponent(runId)}/stages`);
+  },
+
+  getStage(stageId: string): Promise<Stage> {
+    return request(`/v0/stages/${encodeURIComponent(stageId)}`);
+  },
+
+  listStageArtifacts(stageId: string): Promise<{ items: Artifact[] }> {
+    return request(`/v0/stages/${encodeURIComponent(stageId)}/artifacts`);
+  },
+
+  getArtifact<C = unknown>(artifactId: string): Promise<Artifact<C>> {
+    return request(`/v0/artifacts/${encodeURIComponent(artifactId)}`);
+  },
+
+  submitApproval(stageId: string, body: ApprovalRequest): Promise<Stage> {
+    return request(`/v0/stages/${encodeURIComponent(stageId)}/approvals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  },
+
+  retryStage(stageId: string): Promise<Stage> {
+    return request(`/v0/stages/${encodeURIComponent(stageId)}/retry`, {
+      method: 'POST',
+    });
+  },
+
+  listRunAudit(
+    runId: string,
+    params?: { limit?: number; cursor?: string; category?: string; stageId?: string },
+  ): Promise<PaginatedList<AuditEntry>> {
+    const q = new URLSearchParams();
+    if (params?.limit) q.set('limit', String(params.limit));
+    if (params?.cursor) q.set('cursor', params.cursor);
+    if (params?.category) q.set('category', params.category);
+    if (params?.stageId) q.set('stage_id', params.stageId);
+    const qs = q.toString();
+    return request(`/v0/runs/${encodeURIComponent(runId)}/audit${qs ? `?${qs}` : ''}`);
+  },
+
+  /**
+   * SPA-readable prompt render (#215). Same body as the runner's
+   * signature-authed `getStagePrompt` endpoint, no
+   * `X-Fishhawk-Signature` required. Used by the implement-stage
+   * session view to show the constructed prompt the agent received.
+   */
+  getStagePromptRender(stageId: string): Promise<{
+    stage_id: string;
+    stage_type: string;
+    prompt: string;
+    prompt_hash: string;
+  }> {
+    return request(`/v0/stages/${encodeURIComponent(stageId)}/prompt-render`);
+  },
+
+  /**
+   * Latest state per declared blocking check on a stage (#228).
+   * Returns the gate's declared list plus the most-recent observed
+   * state per check name. Declared-but-not-observed entries are
+   * absent from `items` — the SPA fills them with `not_tracked`.
+   *
+   * `fishhawk_audit_complete` (#229) is a self-derived row: the
+   * backend computes its state from artifact + audit-log presence
+   * and ships a `missing[]` list so the SPA can render the failure
+   * reason inline.
+   */
+  listStageChecks(stageId: string): Promise<{
+    declared: string[];
+    /**
+     * Surfaces that contributed to `declared` — one or both of
+     * `branch_protection` and `ruleset:<id>`. Used by the
+     * RequiredChecksPanel attribution sub-label (#256). Optional
+     * on the wire for forward-compat with pre-#256 backends.
+     */
+    sources?: string[];
+    items: Array<{
+      name: string;
+      state: 'pass' | 'fail' | 'pending' | 'not_tracked';
+      status?: string;
+      conclusion?: string | null;
+      head_sha?: string;
+      github_check_run_id?: number | null;
+      ts?: string;
+      missing?: Array<{
+        kind:
+          | 'plan_missing'
+          | 'trace_missing'
+          | 'pr_missing'
+          | 'chain_invalid'
+          | 'chain_unrecoverable'
+          // #282: PR HEAD on GitHub isn't one of Fishhawk's
+          // recorded head_shas — a commit landed outside the
+          // Fishhawk runner.
+          | 'foreign_commit'
+          // #282 (pending-flavored): couldn't read the PR HEAD
+          // from GitHub. Compute demotes the overall state to
+          // pending so a flapping signal doesn't trip branch
+          // protection.
+          | 'head_fetch_failed';
+        detail: string;
+      }>;
+    }>;
+  }> {
+    return request(`/v0/stages/${encodeURIComponent(stageId)}/checks`);
+  },
+
+  /**
+   * Stream the most-recent redacted trace bundle for a stage (#218).
+   * The endpoint serves gzipped JSON Lines bytes; modern browsers
+   * auto-decompress when `Content-Encoding: gzip` is present, so the
+   * caller receives plain JSONL text. Returns the raw Response so
+   * the caller can fold over `response.body` (a streaming
+   * ReadableStream) line-by-line — fits the transcript surface,
+   * which renders progressively rather than buffering the whole
+   * bundle.
+   *
+   * Bypasses the JSON-decoding `request` helper since the body is
+   * not JSON; CSRF auto-attach is unnecessary here (GET).
+   */
+  async getStageTraceStream(stageId: string): Promise<Response> {
+    const res = await fetch(`/v0/stages/${encodeURIComponent(stageId)}/trace`, {
+      credentials: 'include',
+      headers: { Accept: 'application/x-ndjson' },
+    });
+    if (!res.ok) {
+      let body: ApiError | null = null;
+      try {
+        body = (await res.json()) as ApiError;
+      } catch {
+        // Non-JSON error body. Fine.
+      }
+      const msg = body?.message ?? body?.error ?? `request failed: ${res.status}`;
+      throw new ApiClientError(res.status, body, msg);
+    }
+    return res;
+  },
+
+  /**
+   * Cross-chain audit search (#211). Returns per-run rows AND
+   * global-chain rows in one time-descending feed; pagination and
+   * filter envelope mirror listRunAudit so the same usePaginated
+   * hook drives either page.
+   */
+  listGlobalAudit(params?: {
+    limit?: number;
+    cursor?: string;
+    category?: string;
+    runId?: string;
+  }): Promise<PaginatedList<AuditEntry>> {
+    const q = new URLSearchParams();
+    if (params?.limit) q.set('limit', String(params.limit));
+    if (params?.cursor) q.set('cursor', params.cursor);
+    if (params?.category) q.set('category', params.category);
+    if (params?.runId) q.set('run_id', params.runId);
+    const qs = q.toString();
+    return request(`/v0/audit${qs ? `?${qs}` : ''}`);
+  },
+
+  /**
+   * Campaign list (ADR-047 / #1437). Offset-cursor paginated, optional
+   * repo + state filters — mirrors listRuns. Empty params are dropped.
+   */
+  listCampaigns(params?: {
+    limit?: number;
+    cursor?: string;
+    repo?: string;
+    state?: CampaignState;
+  }): Promise<PaginatedList<Campaign>> {
+    const q = new URLSearchParams();
+    if (params?.limit) q.set('limit', String(params.limit));
+    if (params?.cursor) q.set('cursor', params.cursor);
+    if (params?.repo) q.set('repo', params.repo);
+    if (params?.state) q.set('state', params.state);
+    const qs = q.toString();
+    return request(`/v0/campaigns${qs ? `?${qs}` : ''}`);
+  },
+
+  getCampaign(campaignId: string): Promise<Campaign> {
+    return request(`/v0/campaigns/${encodeURIComponent(campaignId)}`);
+  },
+
+  /**
+   * The campaign rollup surface: campaign + items (DAG edges via
+   * depends_on, run links via run_id) + readiness rollup + the distilled
+   * next_action. One fetch drives the whole detail page.
+   */
+  getCampaignStatus(campaignId: string): Promise<CampaignStatus> {
+    return request(`/v0/campaigns/${encodeURIComponent(campaignId)}/status`);
+  },
+};

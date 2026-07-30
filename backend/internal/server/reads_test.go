@@ -1,0 +1,1447 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+)
+
+// stagesRunRepo is the read-side fake for the stages handler. It
+// surfaces the methods the handler actually calls and panics on
+// the others so an accidental call is loud.
+type stagesRunRepo struct {
+	stages   map[uuid.UUID][]*run.Stage
+	listErr  error
+	notFound bool
+}
+
+func newStagesRunRepo() *stagesRunRepo {
+	return &stagesRunRepo{stages: map[uuid.UUID][]*run.Stage{}}
+}
+
+func (r *stagesRunRepo) ListStagesForRun(_ context.Context, runID uuid.UUID) ([]*run.Stage, error) {
+	if r.listErr != nil {
+		return nil, r.listErr
+	}
+	if r.notFound {
+		return nil, run.ErrNotFound
+	}
+	return r.stages[runID], nil
+}
+
+func (r *stagesRunRepo) ListStagesAwaitingApproval(context.Context) ([]*run.Stage, error) {
+	return nil, errors.New("not used")
+}
+func (r *stagesRunRepo) ListReviewStagesAwaitingApproval(context.Context) ([]*run.Stage, error) {
+	return nil, errors.New("not used")
+}
+
+func (r *stagesRunRepo) ListStagesAwaitingChildren(context.Context) ([]*run.Stage, error) {
+	return nil, errors.New("not used")
+}
+
+func (r *stagesRunRepo) ListStagesDispatched(context.Context) ([]*run.Stage, error) {
+	return nil, nil
+}
+
+func (r *stagesRunRepo) RetryStage(context.Context, uuid.UUID, run.StageState) (*run.Stage, error) {
+	return nil, errors.New("not used")
+}
+
+// Unused methods on run.Repository — the handler doesn't touch them.
+func (r *stagesRunRepo) CreateRun(context.Context, run.CreateRunParams) (*run.Run, error) {
+	return nil, errors.New("not used")
+}
+func (r *stagesRunRepo) GetRun(context.Context, uuid.UUID) (*run.Run, error) {
+	return nil, errors.New("not used")
+}
+func (r *stagesRunRepo) GetRunByIdempotencyKey(context.Context, string, string) (*run.Run, error) {
+	return nil, run.ErrNotFound
+}
+func (r *stagesRunRepo) ListRuns(context.Context, run.ListRunsFilter) ([]*run.Run, error) {
+	return nil, errors.New("not used")
+}
+func (r *stagesRunRepo) TransitionRun(context.Context, uuid.UUID, run.State) (*run.Run, error) {
+	return nil, errors.New("not used")
+}
+func (r *stagesRunRepo) RetryRun(context.Context, uuid.UUID, run.State) (*run.Run, error) {
+	return nil, errors.New("not used")
+}
+func (r *stagesRunRepo) SetRunPullRequestURL(context.Context, uuid.UUID, string) (*run.Run, error) {
+	return nil, errors.New("not used")
+}
+func (r *stagesRunRepo) CreateStage(context.Context, run.CreateStageParams) (*run.Stage, error) {
+	return nil, errors.New("not used")
+}
+func (r *stagesRunRepo) GetStage(context.Context, uuid.UUID) (*run.Stage, error) {
+	return nil, errors.New("not used")
+}
+func (r *stagesRunRepo) TransitionStage(context.Context, uuid.UUID, run.StageState, *run.StageCompletion) (*run.Stage, error) {
+	return nil, errors.New("not used")
+}
+
+func TestListRunStages_HappyPath(t *testing.T) {
+	repo := newStagesRunRepo()
+	runID := uuid.New()
+	now := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
+	repo.stages[runID] = []*run.Stage{
+		{ID: uuid.New(), RunID: runID, Sequence: 0, Type: run.StageTypePlan,
+			ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+			State: run.StageStateSucceeded, CreatedAt: now, UpdatedAt: now},
+		{ID: uuid.New(), RunID: runID, Sequence: 1, Type: run.StageTypeImplement,
+			ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+			State: run.StageStateRunning, CreatedAt: now, UpdatedAt: now},
+	}
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: repo})
+
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/v0/runs/%s/stages", runID), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+	}
+
+	var got struct {
+		Items []stageResponse `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != 2 {
+		t.Fatalf("got %d stages, want 2", len(got.Items))
+	}
+	if got.Items[0].Sequence != 0 || got.Items[1].Sequence != 1 {
+		t.Errorf("sequence order broken: %v", []int{got.Items[0].Sequence, got.Items[1].Sequence})
+	}
+	if got.Items[0].Executor.Kind != "agent" || got.Items[0].Executor.Ref != "claude-code" {
+		t.Errorf("executor mapping wrong: %+v", got.Items[0].Executor)
+	}
+}
+
+func TestListRunStages_NotFound(t *testing.T) {
+	repo := newStagesRunRepo()
+	repo.notFound = true
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: repo})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/stages", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", w.Code)
+	}
+}
+
+func TestListRunStages_BadUUID(t *testing.T) {
+	repo := newStagesRunRepo()
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: repo})
+	req := httptest.NewRequest(http.MethodGet, "/v0/runs/not-a-uuid/stages", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestListRunStages_NilRepo(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0"})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/stages", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", w.Code)
+	}
+}
+
+func TestListRunStages_RepoError(t *testing.T) {
+	repo := newStagesRunRepo()
+	repo.listErr = errors.New("db down")
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: repo})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/stages", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", w.Code)
+	}
+}
+
+// --- Stage detail handler ---
+
+func TestGetStage_HappyPath(t *testing.T) {
+	repo := newStagesRunRepo()
+	runID := uuid.New()
+	now := time.Date(2026, 5, 3, 10, 0, 0, 0, time.UTC)
+	stageID := uuid.New()
+	repo.stages[runID] = []*run.Stage{{
+		ID: stageID, RunID: runID, Sequence: 0, Type: run.StageTypePlan,
+		ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+		State: run.StageStateAwaitingApproval, CreatedAt: now, UpdatedAt: now,
+	}}
+	// stagesRunRepo's GetStage isn't implemented; extend the
+	// fake by direct map lookup. Build a small adapter.
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: &stageGetRepo{stagesRunRepo: repo}})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/stages/%s", stageID), nil)
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+	}
+	var got stageResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != stageID {
+		t.Errorf("ID = %s", got.ID)
+	}
+	if got.State != string(run.StageStateAwaitingApproval) {
+		t.Errorf("State = %q", got.State)
+	}
+}
+
+// TestStageResolvedModel_FromAudit drives the per-stage resolved_model
+// observability seam end to end (#1427): a model_resolved audit entry keyed
+// to the implement stage must surface as resolved_model on BOTH the single
+// stage read (GET /v0/stages/{id}) and the list read (GET /v0/runs/{id}/stages),
+// while a stage with no model_resolved entry carries the empty string. This is
+// the cross-boundary assertion the original slice omitted: audit persistence ->
+// read handler -> serialized JSON response.
+func TestStageResolvedModel_FromAudit(t *testing.T) {
+	repo := newStagesRunRepo()
+	runID := uuid.New()
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	planID, implID := uuid.New(), uuid.New()
+	repo.stages[runID] = []*run.Stage{
+		{ID: planID, RunID: runID, Sequence: 0, Type: run.StageTypePlan,
+			ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+			State: run.StageStateSucceeded, CreatedAt: now, UpdatedAt: now},
+		{ID: implID, RunID: runID, Sequence: 1, Type: run.StageTypeImplement,
+			ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+			State: run.StageStateRunning, CreatedAt: now, UpdatedAt: now},
+	}
+
+	// Seed a model_resolved entry tagged for the implement stage only.
+	a := newAuditReadFake()
+	payload, err := json.Marshal(modelResolvedPayload{
+		ResolvedModel: ResolvedModel{Value: "claude-opus-4-8", Source: ModelSourceOperator},
+		StageType:     string(run.StageTypeImplement),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.byCat[CategoryModelResolved] = []*audit.Entry{{
+		ID: uuid.New(), Sequence: 1, RunID: &runID, StageID: &implID,
+		Timestamp: now, Category: CategoryModelResolved, Payload: payload,
+		EntryHash: "hash-mr",
+	}}
+
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: &stageGetRepo{stagesRunRepo: repo}, AuditRepo: a})
+
+	// (a) Single stage read crosses audit -> handler -> JSON.
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/v0/stages/%s", implID), nil)
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET stage status = %d:\n%s", w.Code, w.Body.String())
+	}
+	var single stageResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &single); err != nil {
+		t.Fatal(err)
+	}
+	if single.ResolvedModel != "claude-opus-4-8" {
+		t.Errorf("GET stage resolved_model = %q, want claude-opus-4-8", single.ResolvedModel)
+	}
+	// The field is always present (not omitempty): the raw body carries the key.
+	if !strings.Contains(w.Body.String(), `"resolved_model"`) {
+		t.Errorf("body should always carry resolved_model key, got:\n%s", w.Body.String())
+	}
+
+	// (b) List read surfaces the model on the implement item and "" on the
+	// plan item (no model_resolved entry tagged plan).
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/v0/runs/%s/stages", runID), nil)
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET stages status = %d:\n%s", w.Code, w.Body.String())
+	}
+	var list struct {
+		Items []stageResponse `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("got %d stages, want 2", len(list.Items))
+	}
+	byType := map[string]stageResponse{}
+	for _, it := range list.Items {
+		byType[it.Type] = it
+	}
+	if got := byType[string(run.StageTypeImplement)].ResolvedModel; got != "claude-opus-4-8" {
+		t.Errorf("implement resolved_model = %q, want claude-opus-4-8", got)
+	}
+	if got := byType[string(run.StageTypePlan)].ResolvedModel; got != "" {
+		t.Errorf("plan resolved_model = %q, want empty (no model_resolved entry)", got)
+	}
+}
+
+// TestStageResolvedModel_EmptyWhenNoAudit asserts the fail-open negative case:
+// a stage read with no AuditRepo wired (or no model_resolved entry) degrades
+// resolved_model to the empty string rather than erroring (#1427).
+func TestStageResolvedModel_EmptyWhenNoAudit(t *testing.T) {
+	repo := newStagesRunRepo()
+	runID, stageID := uuid.New(), uuid.New()
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo.stages[runID] = []*run.Stage{{
+		ID: stageID, RunID: runID, Sequence: 1, Type: run.StageTypeImplement,
+		ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+		State: run.StageStateRunning, CreatedAt: now, UpdatedAt: now,
+	}}
+	// No AuditRepo: gateResolvedModelForStage returns ok=false, helper yields "".
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: &stageGetRepo{stagesRunRepo: repo}})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/v0/stages/%s", stageID), nil)
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+	}
+	var got stageResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ResolvedModel != "" {
+		t.Errorf("resolved_model = %q, want empty when no audit configured", got.ResolvedModel)
+	}
+}
+
+// TestGetStage_GateShapeOnWire verifies the persisted Gate (#213)
+// reaches the SPA via the HTTP response — this is what the
+// review-stage detail page reads to render blocking_checks +
+// approvers without re-parsing the workflow spec.
+func TestGetStage_GateShapeOnWire(t *testing.T) {
+	repo := newStagesRunRepo()
+	runID, stageID := uuid.New(), uuid.New()
+	now := time.Date(2026, 5, 3, 10, 0, 0, 0, time.UTC)
+	repo.stages[runID] = []*run.Stage{{
+		ID: stageID, RunID: runID, Sequence: 0, Type: run.StageTypeReview,
+		ExecutorKind: run.ExecutorHuman, ExecutorRef: "human",
+		State: run.StageStateAwaitingApproval, CreatedAt: now, UpdatedAt: now,
+		Gate: &run.Gate{
+			Kind:      run.GateKindApproval,
+			Approvers: &run.GateApprovers{AnyOf: []string{"founder"}},
+		},
+	}}
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: &stageGetRepo{stagesRunRepo: repo}})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/v0/stages/%s", stageID), nil)
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	var got stageResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Gate == nil {
+		t.Fatal("response.gate = nil; want approval gate")
+	}
+	if got.Gate.Type != "approval" {
+		t.Errorf("gate.type = %q, want approval", got.Gate.Type)
+	}
+	if got.Gate.Approvers == nil || len(got.Gate.Approvers.AnyOf) != 1 || got.Gate.Approvers.AnyOf[0] != "founder" {
+		t.Errorf("gate.approvers = %+v", got.Gate.Approvers)
+	}
+}
+
+// TestGetStage_GateOmittedWhenNil confirms gate=nil → omitted from
+// the JSON body. The SPA's TS type makes Stage.gate optional, so a
+// non-empty `gate: null` would force every consumer to handle the
+// extra null branch unnecessarily.
+func TestGetStage_GateOmittedWhenNil(t *testing.T) {
+	repo := newStagesRunRepo()
+	runID, stageID := uuid.New(), uuid.New()
+	now := time.Date(2026, 5, 3, 10, 0, 0, 0, time.UTC)
+	repo.stages[runID] = []*run.Stage{{
+		ID: stageID, RunID: runID, Sequence: 0, Type: run.StageTypeImplement,
+		ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+		State: run.StageStateRunning, CreatedAt: now, UpdatedAt: now,
+		// Gate left nil.
+	}}
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: &stageGetRepo{stagesRunRepo: repo}})
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/v0/stages/%s", stageID), nil)
+	s.Handler().ServeHTTP(w, req)
+
+	body := w.Body.String()
+	if strings.Contains(body, `"gate"`) {
+		t.Errorf("body should omit gate when stage has no gate, got:\n%s", body)
+	}
+}
+
+// stageGetRepo extends stagesRunRepo with a working GetStage so the
+// handler test can resolve stages.
+type stageGetRepo struct {
+	*stagesRunRepo
+}
+
+func (r *stageGetRepo) GetStage(_ context.Context, id uuid.UUID) (*run.Stage, error) {
+	for _, list := range r.stages {
+		for _, st := range list {
+			if st.ID == id {
+				return st, nil
+			}
+		}
+	}
+	return nil, run.ErrNotFound
+}
+
+func TestGetStage_NotFound(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: &stageGetRepo{stagesRunRepo: newStagesRunRepo()}})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/stages/%s", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", w.Code)
+	}
+}
+
+func TestGetStage_BadUUID(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: &stageGetRepo{stagesRunRepo: newStagesRunRepo()}})
+	req := httptest.NewRequest(http.MethodGet, "/v0/stages/not-a-uuid", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestGetStage_NilRepo(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0"})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/stages/%s", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", w.Code)
+	}
+}
+
+// --- Artifact handlers ---
+
+// fakeArtifactRepo is the in-memory artifact.Repository for handler
+// tests. Backs both the read handlers and the plan-upload handler;
+// Create + GetByHash are usable so plan_test.go can exercise the
+// idempotent re-upload path without standing up Postgres.
+type fakeArtifactRepo struct {
+	mu           sync.Mutex
+	all          []*artifact.Artifact
+	listErr      error
+	getErr       error
+	createErr    error
+	getByHashErr error
+	notFound     bool
+}
+
+func newFakeArtifactRepo() *fakeArtifactRepo {
+	return &fakeArtifactRepo{}
+}
+
+func (f *fakeArtifactRepo) Create(_ context.Context, p artifact.CreateParams) (*artifact.Artifact, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.createErr != nil {
+		return nil, f.createErr
+	}
+	a := &artifact.Artifact{
+		ID:            uuid.New(),
+		StageID:       p.StageID,
+		Kind:          p.Kind,
+		SchemaVersion: p.SchemaVersion,
+		Content:       p.Content,
+		ContentHash:   p.ContentHash,
+		CreatedAt:     time.Now().UTC(),
+	}
+	f.all = append(f.all, a)
+	return a, nil
+}
+
+func (f *fakeArtifactRepo) Get(_ context.Context, id uuid.UUID) (*artifact.Artifact, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	if f.notFound {
+		return nil, artifact.ErrNotFound
+	}
+	for _, a := range f.all {
+		if a.ID == id {
+			return a, nil
+		}
+	}
+	return nil, artifact.ErrNotFound
+}
+
+func (f *fakeArtifactRepo) ListForStage(_ context.Context, stageID uuid.UUID) ([]*artifact.Artifact, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	var out []*artifact.Artifact
+	for _, a := range f.all {
+		if a.StageID == stageID {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeArtifactRepo) GetByHash(_ context.Context, stageID uuid.UUID, contentHash string) (*artifact.Artifact, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getByHashErr != nil {
+		return nil, f.getByHashErr
+	}
+	for _, a := range f.all {
+		if a.StageID == stageID && a.ContentHash == contentHash {
+			return a, nil
+		}
+	}
+	return nil, artifact.ErrNotFound
+}
+
+func samplePlanArtifact(stageID uuid.UUID) *artifact.Artifact {
+	v := "standard_v1"
+	return &artifact.Artifact{
+		ID:            uuid.New(),
+		StageID:       stageID,
+		Kind:          artifact.KindPlan,
+		SchemaVersion: &v,
+		Content:       json.RawMessage(`{"plan_version":"standard_v1"}`),
+		ContentHash:   "abc123",
+		CreatedAt:     time.Now().UTC(),
+	}
+}
+
+func TestListStageArtifacts_HappyPath(t *testing.T) {
+	repo := newFakeArtifactRepo()
+	stageID := uuid.New()
+	repo.all = []*artifact.Artifact{samplePlanArtifact(stageID), samplePlanArtifact(stageID)}
+	s := New(Config{Addr: "127.0.0.1:0", ArtifactRepo: repo})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/stages/%s/artifacts", stageID), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	var got struct {
+		Items []artifactResponse `json:"items"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if len(got.Items) != 2 {
+		t.Errorf("items = %d, want 2", len(got.Items))
+	}
+}
+
+func TestListStageArtifacts_EmptyForUnknownStage(t *testing.T) {
+	// We don't 404 — empty list is the honest answer (stage might
+	// exist but have produced nothing yet).
+	repo := newFakeArtifactRepo()
+	s := New(Config{Addr: "127.0.0.1:0", ArtifactRepo: repo})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/stages/%s/artifacts", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", w.Code)
+	}
+}
+
+func TestListStageArtifacts_BadUUID(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0", ArtifactRepo: newFakeArtifactRepo()})
+	req := httptest.NewRequest(http.MethodGet, "/v0/stages/not-a-uuid/artifacts", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestListStageArtifacts_NilRepo(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0"})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/stages/%s/artifacts", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", w.Code)
+	}
+}
+
+func TestListStageArtifacts_RepoError(t *testing.T) {
+	repo := newFakeArtifactRepo()
+	repo.listErr = errors.New("db down")
+	s := New(Config{Addr: "127.0.0.1:0", ArtifactRepo: repo})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/stages/%s/artifacts", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", w.Code)
+	}
+}
+
+func TestGetArtifact_HappyPath(t *testing.T) {
+	repo := newFakeArtifactRepo()
+	a := samplePlanArtifact(uuid.New())
+	repo.all = []*artifact.Artifact{a}
+	s := New(Config{Addr: "127.0.0.1:0", ArtifactRepo: repo})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/artifacts/%s", a.ID), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+	}
+	var got artifactResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != a.ID {
+		t.Errorf("ID = %s", got.ID)
+	}
+	if got.Kind != string(artifact.KindPlan) {
+		t.Errorf("Kind = %q", got.Kind)
+	}
+	if got.SchemaVersion == nil || *got.SchemaVersion != "standard_v1" {
+		t.Errorf("SchemaVersion = %v", got.SchemaVersion)
+	}
+	if !strings.Contains(string(got.Content), "standard_v1") {
+		t.Errorf("Content not preserved: %s", got.Content)
+	}
+}
+
+func TestGetArtifact_NotFound(t *testing.T) {
+	repo := newFakeArtifactRepo()
+	repo.notFound = true
+	s := New(Config{Addr: "127.0.0.1:0", ArtifactRepo: repo})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/artifacts/%s", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), `"artifact_not_found"`) {
+		t.Errorf("body missing artifact_not_found: %s", w.Body.String())
+	}
+}
+
+func TestGetArtifact_BadUUID(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0", ArtifactRepo: newFakeArtifactRepo()})
+	req := httptest.NewRequest(http.MethodGet, "/v0/artifacts/not-a-uuid", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestGetArtifact_NilRepo(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0"})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/artifacts/%s", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", w.Code)
+	}
+}
+
+func TestGetArtifact_RepoError(t *testing.T) {
+	repo := newFakeArtifactRepo()
+	repo.getErr = errors.New("db down")
+	s := New(Config{Addr: "127.0.0.1:0", ArtifactRepo: repo})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/artifacts/%s", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", w.Code)
+	}
+}
+
+// auditReadFake is the read-side audit.Repository fake.
+type auditReadFake struct {
+	mu        sync.Mutex
+	all       []*audit.Entry
+	byCat     map[string][]*audit.Entry
+	listErr   error
+	listAllFn func(audit.ListAllParams) ([]*audit.Entry, error)
+}
+
+func newAuditReadFake() *auditReadFake {
+	return &auditReadFake{byCat: map[string][]*audit.Entry{}}
+}
+
+func (a *auditReadFake) Append(context.Context, audit.AppendParams) (*audit.Entry, error) {
+	return nil, errors.New("not used")
+}
+
+func (a *auditReadFake) ChainsByParent(_ context.Context, _ uuid.UUID, _ bool) ([]*audit.Entry, error) {
+	return nil, nil
+}
+func (a *auditReadFake) AppendChained(context.Context, audit.ChainAppendParams) (*audit.Entry, error) {
+	return nil, errors.New("not used")
+}
+func (a *auditReadFake) AppendGlobalChained(context.Context, audit.GlobalChainAppendParams) (*audit.Entry, error) {
+	return nil, errors.New("not used")
+}
+func (a *auditReadFake) ListGlobal(context.Context) ([]*audit.Entry, error) {
+	return nil, errors.New("not used")
+}
+func (a *auditReadFake) ListAll(_ context.Context, p audit.ListAllParams) ([]*audit.Entry, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.listAllFn != nil {
+		return a.listAllFn(p)
+	}
+	if a.listErr != nil {
+		return nil, a.listErr
+	}
+	return a.all, nil
+}
+func (a *auditReadFake) Get(context.Context, uuid.UUID) (*audit.Entry, error) {
+	return nil, errors.New("not used")
+}
+func (a *auditReadFake) ListForRun(_ context.Context, _ uuid.UUID) ([]*audit.Entry, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.listErr != nil {
+		return nil, a.listErr
+	}
+	return a.all, nil
+}
+func (a *auditReadFake) LastForRun(context.Context, uuid.UUID) (*audit.Entry, error) {
+	return nil, errors.New("not used")
+}
+func (a *auditReadFake) ListForRunByCategory(_ context.Context, _ uuid.UUID, cat string) ([]*audit.Entry, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.listErr != nil {
+		return nil, a.listErr
+	}
+	return a.byCat[cat], nil
+}
+
+func makeAuditEntries(n int) []*audit.Entry {
+	rid := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+	out := make([]*audit.Entry, n)
+	for i := range out {
+		out[i] = &audit.Entry{
+			ID:        uuid.New(),
+			Sequence:  int64(i + 1),
+			RunID:     &rid,
+			Timestamp: time.Date(2026, 5, 2, 12, 0, i, 0, time.UTC),
+			Category:  "trace_uploaded",
+			Payload:   json.RawMessage(`{}`),
+			EntryHash: fmt.Sprintf("hash-%d", i),
+		}
+	}
+	return out
+}
+
+func TestListRunAudit_HappyPath(t *testing.T) {
+	a := newAuditReadFake()
+	a.all = makeAuditEntries(3)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Items      []auditEntryResponse `json:"items"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != 3 {
+		t.Errorf("items = %d, want 3", len(got.Items))
+	}
+	if got.NextCursor != "" {
+		t.Errorf("next_cursor = %q, want empty (all in one page)", got.NextCursor)
+	}
+}
+
+func TestListRunAudit_PaginationCursor(t *testing.T) {
+	a := newAuditReadFake()
+	a.all = makeAuditEntries(5)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	// First page: limit=2 → entries 1,2; next_cursor non-empty.
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?limit=2", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	var page1 struct {
+		Items      []auditEntryResponse `json:"items"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &page1)
+	if len(page1.Items) != 2 {
+		t.Errorf("page1 size = %d, want 2", len(page1.Items))
+	}
+	if page1.NextCursor == "" {
+		t.Fatal("page1 next_cursor empty; expected a cursor")
+	}
+
+	// Follow the cursor → entries 3,4; still has more.
+	req = httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?limit=2&cursor=%s", uuid.New(), page1.NextCursor), nil)
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	var page2 struct {
+		Items      []auditEntryResponse `json:"items"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &page2)
+	if len(page2.Items) != 2 {
+		t.Errorf("page2 size = %d, want 2", len(page2.Items))
+	}
+	if page2.NextCursor == "" {
+		t.Fatal("page2 next_cursor empty; expected a cursor")
+	}
+	if page2.Items[0].Sequence != 3 {
+		t.Errorf("page2 first sequence = %d, want 3", page2.Items[0].Sequence)
+	}
+
+	// Last page: 1 item, empty next_cursor.
+	req = httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?limit=2&cursor=%s", uuid.New(), page2.NextCursor), nil)
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	var page3 struct {
+		Items      []auditEntryResponse `json:"items"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &page3)
+	if len(page3.Items) != 1 {
+		t.Errorf("page3 size = %d, want 1", len(page3.Items))
+	}
+	if page3.NextCursor != "" {
+		t.Errorf("page3 next_cursor = %q, want empty (end of stream)", page3.NextCursor)
+	}
+}
+
+func TestListRunAudit_CategoryFilter(t *testing.T) {
+	a := newAuditReadFake()
+	a.byCat["plan_generated"] = makeAuditEntries(2)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?category=plan_generated", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	var got struct {
+		Items []auditEntryResponse `json:"items"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if len(got.Items) != 2 {
+		t.Errorf("items = %d, want 2", len(got.Items))
+	}
+}
+
+// TestListRunAudit_UnknownCategory_400 is the #1764 endpoint fail-loud proof:
+// an unknown category query param is rejected 400 validation_failed naming the
+// nearest known categories, rather than returning a permissive empty page that
+// would silently arm an unsatisfiable await.
+func TestListRunAudit_UnknownCategory_400(t *testing.T) {
+	a := newAuditReadFake()
+	a.byCat["plan_generated"] = makeAuditEntries(2)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?category=scope_amendment_pending", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 on an unknown category:\n%s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Error struct {
+			Code    string `json:"code"`
+			Details struct {
+				Suggestions []string `json:"suggestions"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Error.Code != "validation_failed" {
+		t.Errorf("error code = %q, want validation_failed", got.Error.Code)
+	}
+	found := false
+	for _, sug := range got.Error.Details.Suggestions {
+		if sug == "scope_amendment_requested" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("suggestions %v should name scope_amendment_requested", got.Error.Details.Suggestions)
+	}
+}
+
+// TestListRunAudit_PlanTestSweepCategory_200 is the #1850 endpoint repair
+// proof: plan_test_sweep is a real audit category the backend emits (the
+// loadTestSweep enrichment fishhawk_get_plan issues queries it), but it was
+// absent from the KnownCategories registry, so GET
+// /v0/runs/{run_id}/audit?category=plan_test_sweep returned 400
+// validation_failed and broke get_plan on every run. With the category now
+// registered, the same request must return 200 through the HTTP handler — the
+// same shape as the category-validation tests above, asserting the observable
+// repair rather than only registry membership.
+func TestListRunAudit_PlanTestSweepCategory_200(t *testing.T) {
+	a := newAuditReadFake()
+	a.byCat["plan_test_sweep"] = makeAuditEntries(1)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?category=plan_test_sweep", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for the now-registered plan_test_sweep category "+
+			"(not 400 validation_failed):\n%s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Items []auditEntryResponse `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != 1 {
+		t.Errorf("items = %d, want 1 (the plan_test_sweep entry)", len(got.Items))
+	}
+}
+
+// TestListRunAudit_UnknownCategory_AllowUnknown_200 proves the escape hatch:
+// allow_unknown=true bypasses the known-category validation, so an unlisted
+// category returns 200 (an empty page here, since the fake has no such
+// entries) rather than 400.
+func TestListRunAudit_UnknownCategory_AllowUnknown_200(t *testing.T) {
+	a := newAuditReadFake()
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?category=scope_amendment_pending&allow_unknown=true", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 with allow_unknown=true:\n%s", w.Code, w.Body.String())
+	}
+}
+
+// TestListRunAudit_StageFilter verifies the stage_id query param
+// (#215) narrows the per-run feed to entries for that stage. The
+// implement-stage session view depends on this so the activity
+// feed shows only the session's events, not sibling stages'.
+func TestListRunAudit_StageFilter(t *testing.T) {
+	stageA := uuid.New()
+	stageB := uuid.New()
+	rid := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+
+	mk := func(stageID uuid.UUID, seq int64, cat string) *audit.Entry {
+		return &audit.Entry{
+			ID:        uuid.New(),
+			Sequence:  seq,
+			RunID:     &rid,
+			StageID:   &stageID,
+			Timestamp: time.Date(2026, 5, 7, 10, 0, int(seq), 0, time.UTC),
+			Category:  cat,
+			Payload:   json.RawMessage(`{}`),
+			EntryHash: fmt.Sprintf("hash-%d", seq),
+		}
+	}
+	a := newAuditReadFake()
+	a.all = []*audit.Entry{
+		mk(stageA, 1, "stage_dispatched"),
+		mk(stageB, 2, "stage_dispatched"),
+		mk(stageA, 3, "trace_uploaded"),
+		mk(stageB, 4, "trace_uploaded"),
+	}
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?stage_id=%s", rid, stageA), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Items []auditEntryResponse `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != 2 {
+		t.Fatalf("items = %d, want 2 (stageA only)", len(got.Items))
+	}
+	for _, e := range got.Items {
+		if e.StageID == nil || *e.StageID != stageA {
+			t.Errorf("filter leaked: got StageID %v, want %v", e.StageID, stageA)
+		}
+	}
+}
+
+// TestListRunAudit_SinceSequenceFilter verifies the since_sequence
+// query param (#962) narrows the feed to entries with Sequence
+// strictly greater than the anchor — the contract the sequence-
+// anchored await primitive (fishhawk_await_audit) re-arms on.
+func TestListRunAudit_SinceSequenceFilter(t *testing.T) {
+	a := newAuditReadFake()
+	a.all = makeAuditEntries(5)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?since_sequence=3", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Items []auditEntryResponse `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != 2 {
+		t.Fatalf("items = %d, want 2 (sequences 4,5)", len(got.Items))
+	}
+	for i, e := range got.Items {
+		if e.Sequence <= 3 {
+			t.Errorf("item %d has sequence %d, want strictly > 3", i, e.Sequence)
+		}
+	}
+}
+
+func TestListRunAudit_SinceSequenceZero_NoOp(t *testing.T) {
+	a := newAuditReadFake()
+	a.all = makeAuditEntries(3)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?since_sequence=0", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	var got struct {
+		Items []auditEntryResponse `json:"items"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if len(got.Items) != 3 {
+		t.Errorf("items = %d, want 3 (since_sequence=0 is a no-op)", len(got.Items))
+	}
+}
+
+func TestListRunAudit_BadSinceSequence_400(t *testing.T) {
+	a := newAuditReadFake()
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	for _, bad := range []string{"abc", "-1", "1.5"} {
+		req := httptest.NewRequest(http.MethodGet,
+			fmt.Sprintf("/v0/runs/%s/audit?since_sequence=%s", uuid.New(), bad), nil)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("since_sequence=%q: status = %d, want 400", bad, w.Code)
+		}
+		if !strings.Contains(w.Body.String(), `"validation_failed"`) {
+			t.Errorf("since_sequence=%q: body missing validation_failed: %s", bad, w.Body.String())
+		}
+	}
+}
+
+// TestListRunAudit_SinceSequenceComposesWithCategoryAndLimit drives
+// the filter through the category fetch + pagination together: the
+// since filter applies before paging, so limit=1 returns the FIRST
+// entry past the anchor (sequence-ascending), which is exactly the
+// await primitive's fast-path read.
+func TestListRunAudit_SinceSequenceComposesWithCategoryAndLimit(t *testing.T) {
+	a := newAuditReadFake()
+	a.byCat["implement_reviewed"] = makeAuditEntries(5)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?category=implement_reviewed&since_sequence=2&limit=1", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Items      []auditEntryResponse `json:"items"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != 1 {
+		t.Fatalf("items = %d, want 1", len(got.Items))
+	}
+	if got.Items[0].Sequence != 3 {
+		t.Errorf("first item sequence = %d, want 3 (first past the anchor)", got.Items[0].Sequence)
+	}
+	if got.NextCursor == "" {
+		t.Error("next_cursor empty; expected a cursor (sequences 4,5 remain)")
+	}
+}
+
+func TestListRunAudit_BadStageID_400(t *testing.T) {
+	a := newAuditReadFake()
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?stage_id=not-a-uuid", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400 on malformed stage_id", w.Code)
+	}
+}
+
+func TestListRunAudit_BadLimit(t *testing.T) {
+	a := newAuditReadFake()
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?limit=999999", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestListRunAudit_BadCursor(t *testing.T) {
+	a := newAuditReadFake()
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit?cursor=not-base64!!", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), `"cursor_invalid"`) {
+		t.Errorf("body missing cursor_invalid: %s", w.Body.String())
+	}
+}
+
+func TestListRunAudit_NilRepo(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0"})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", w.Code)
+	}
+}
+
+func TestListRunAudit_RepoError(t *testing.T) {
+	a := newAuditReadFake()
+	a.listErr = errors.New("db down")
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/runs/%s/audit", uuid.New()), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", w.Code)
+	}
+}
+
+func TestListRunAudit_BadUUID(t *testing.T) {
+	a := newAuditReadFake()
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	req := httptest.NewRequest(http.MethodGet, "/v0/runs/not-a-uuid/audit", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestEncodeDecodeOffsetCursor(t *testing.T) {
+	for _, n := range []int{0, 1, 100, 99999} {
+		c := encodeOffsetCursor(n)
+		got, err := decodeOffsetCursor(c)
+		if err != nil {
+			t.Errorf("decode(%q): %v", c, err)
+		}
+		if got != n {
+			t.Errorf("round-trip: %d → %q → %d", n, c, got)
+		}
+	}
+}
+
+func TestPageOffset_OutOfRange(t *testing.T) {
+	items := []int{1, 2, 3}
+	page, next := pageOffset(items, 10, 5)
+	if page != nil || next != "" {
+		t.Errorf("got (%v, %q), want (nil, '')", page, next)
+	}
+}
+
+func TestParseLimit(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    int
+		wantErr bool
+	}{
+		{"", 100, false},
+		{"50", 50, false},
+		{"500", 500, false},
+		{"0", 0, true},
+		{"-1", 0, true},
+		{"501", 0, true},
+		{"abc", 0, true},
+	}
+	for _, c := range cases {
+		got, err := parseLimit(c.raw, 100, 500)
+		if (err != nil) != c.wantErr {
+			t.Errorf("parseLimit(%q): err = %v, wantErr %v", c.raw, err, c.wantErr)
+		}
+		if !c.wantErr && got != c.want {
+			t.Errorf("parseLimit(%q) = %d, want %d", c.raw, got, c.want)
+		}
+	}
+}
+
+// makeGlobalAuditEntries returns n entries split across the per-run
+// chain (RunID set) and the global chain (RunID nil) so ListAll
+// tests can verify both partitions show up.
+func makeGlobalAuditEntries(n int) []*audit.Entry {
+	rid := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+	out := make([]*audit.Entry, n)
+	for i := range out {
+		var runID *uuid.UUID
+		var stageID *uuid.UUID
+		category := "trace_uploaded"
+		if i%2 == 1 {
+			// Odd entries are global-chain (token issuance, etc.).
+			category = "installation_token_issued"
+		} else {
+			runID = &rid
+			sid := uuid.New()
+			stageID = &sid
+		}
+		out[i] = &audit.Entry{
+			ID:        uuid.New(),
+			Sequence:  int64(i + 1),
+			RunID:     runID,
+			StageID:   stageID,
+			Timestamp: time.Date(2026, 5, 2, 12, 0, n-i, 0, time.UTC),
+			Category:  category,
+			Payload:   json.RawMessage(`{}`),
+			EntryHash: fmt.Sprintf("hash-%d", i),
+		}
+	}
+	return out
+}
+
+func TestListGlobalAudit_HappyPath_MixesBothChains(t *testing.T) {
+	a := newAuditReadFake()
+	a.all = makeGlobalAuditEntries(4)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet, "/v0/audit", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Items      []auditEntryResponse `json:"items"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != 4 {
+		t.Fatalf("items = %d, want 4 (both chains in one feed)", len(got.Items))
+	}
+	hasRun, hasGlobal := false, false
+	for _, e := range got.Items {
+		if e.RunID != nil {
+			hasRun = true
+		} else {
+			hasGlobal = true
+		}
+	}
+	if !hasRun || !hasGlobal {
+		t.Errorf("ListAll feed missed a chain: run=%v global=%v", hasRun, hasGlobal)
+	}
+}
+
+func TestListGlobalAudit_NilRepo_503(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0"})
+	req := httptest.NewRequest(http.MethodGet, "/v0/audit", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503 when AuditRepo nil", w.Code)
+	}
+}
+
+func TestListGlobalAudit_BadLimit_400(t *testing.T) {
+	a := newAuditReadFake()
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	req := httptest.NewRequest(http.MethodGet, "/v0/audit?limit=999999", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestListGlobalAudit_BadCursor_400(t *testing.T) {
+	a := newAuditReadFake()
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	req := httptest.NewRequest(http.MethodGet, "/v0/audit?cursor=garbage", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestListGlobalAudit_BadRunID_400(t *testing.T) {
+	a := newAuditReadFake()
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	req := httptest.NewRequest(http.MethodGet, "/v0/audit?run_id=not-a-uuid", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestListGlobalAudit_RunIDFilter_PassesThrough(t *testing.T) {
+	// The handler shouldn't itself filter; it should hand the
+	// run_id to the repo via ListAllParams. Capture the params
+	// to verify the wire-up.
+	a := newAuditReadFake()
+	var captured audit.ListAllParams
+	a.listAllFn = func(p audit.ListAllParams) ([]*audit.Entry, error) {
+		captured = p
+		return nil, nil
+	}
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	rid := uuid.New()
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/v0/audit?run_id=%s&category=plan_generated", rid), nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if captured.RunID == nil || *captured.RunID != rid {
+		t.Errorf("RunID = %v, want %v", captured.RunID, rid)
+	}
+	if captured.Category == nil || *captured.Category != "plan_generated" {
+		t.Errorf("Category = %v, want plan_generated", captured.Category)
+	}
+}
+
+func TestListGlobalAudit_RepoError_500(t *testing.T) {
+	a := newAuditReadFake()
+	a.listErr = errors.New("db down")
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	req := httptest.NewRequest(http.MethodGet, "/v0/audit", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", w.Code)
+	}
+}
+
+func TestListGlobalAudit_PaginationCursor(t *testing.T) {
+	a := newAuditReadFake()
+	a.all = makeGlobalAuditEntries(5)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	req := httptest.NewRequest(http.MethodGet, "/v0/audit?limit=2", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	var page1 struct {
+		Items      []auditEntryResponse `json:"items"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &page1)
+	if len(page1.Items) != 2 || page1.NextCursor == "" {
+		t.Fatalf("page1: items=%d cursor=%q", len(page1.Items), page1.NextCursor)
+	}
+
+	req = httptest.NewRequest(http.MethodGet,
+		"/v0/audit?limit=2&cursor="+page1.NextCursor, nil)
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	var page2 struct {
+		Items      []auditEntryResponse `json:"items"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &page2)
+	if len(page2.Items) != 2 || page2.NextCursor == "" {
+		t.Fatalf("page2: items=%d cursor=%q", len(page2.Items), page2.NextCursor)
+	}
+	// Last page: 1 entry, no cursor.
+	req = httptest.NewRequest(http.MethodGet,
+		"/v0/audit?limit=2&cursor="+page2.NextCursor, nil)
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	var page3 struct {
+		Items      []auditEntryResponse `json:"items"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &page3)
+	if len(page3.Items) != 1 || page3.NextCursor != "" {
+		t.Errorf("page3: items=%d cursor=%q (want 1, empty)", len(page3.Items), page3.NextCursor)
+	}
+}

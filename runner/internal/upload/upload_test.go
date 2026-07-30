@@ -1,0 +1,2098 @@
+package upload
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kuhlman-labs/fishhawk/runner/internal/reachability"
+)
+
+// fakeBackend builds a httptest.Server with handlers that mimic the
+// production endpoints' shape. Tests can drive each handler's
+// behavior via fields on fakeBackend.
+type fakeBackend struct {
+	mu sync.Mutex
+
+	// signing-key handler config
+	issueStatus   int
+	issueResponse signingKeyResponse
+	issueErrCount int // forces N consecutive 500s before success
+
+	// trace handler config
+	shipStatus    int
+	shipBody      string // optional response body override
+	shipErrCount  int    // N consecutive 500s before success
+	receivedBody  []byte
+	receivedSig   string
+	receivedQuery string
+	calls         int
+
+	// prompt handler config
+	promptStatus       int
+	promptBody         string // canned response body; if empty, default JSON is built
+	promptErrCount     int
+	promptReceivedSig  string
+	promptReceivedPath string
+	promptCalls        int
+}
+
+func newFakeBackend(t *testing.T) (*fakeBackend, *httptest.Server) {
+	t.Helper()
+	fb := &fakeBackend{
+		issueStatus:  http.StatusCreated,
+		shipStatus:   http.StatusAccepted,
+		promptStatus: http.StatusOK,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v0/runs/{run_id}/signing-key", func(w http.ResponseWriter, r *http.Request) {
+		fb.mu.Lock()
+		if fb.issueErrCount > 0 {
+			fb.issueErrCount--
+			fb.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		s := fb.issueStatus
+		resp := fb.issueResponse
+		if resp.RunID == "" {
+			resp.RunID = r.PathValue("run_id")
+		}
+		fb.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(s)
+		if s == http.StatusCreated {
+			_ = json.NewEncoder(w).Encode(resp)
+		}
+	})
+	mux.HandleFunc("POST /v0/runs/{run_id}/trace", func(w http.ResponseWriter, r *http.Request) {
+		fb.mu.Lock()
+		fb.calls++
+		if fb.shipErrCount > 0 {
+			fb.shipErrCount--
+			fb.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		s := fb.shipStatus
+		body := fb.shipBody
+		fb.mu.Unlock()
+
+		// Capture the request for assertions.
+		raw, _ := io.ReadAll(r.Body)
+		fb.mu.Lock()
+		fb.receivedBody = raw
+		fb.receivedSig = r.Header.Get("X-Fishhawk-Signature")
+		fb.receivedQuery = r.URL.RawQuery
+		fb.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(s)
+		if s == http.StatusAccepted && body == "" {
+			_ = json.NewEncoder(w).Encode(ShipResult{
+				RunID:       r.PathValue("run_id"),
+				StageID:     r.URL.Query().Get("stage_id"),
+				Variant:     r.URL.Query().Get("variant"),
+				ContentHash: hex.EncodeToString(func() []byte { d := sha256.Sum256(raw); return d[:] }()),
+			})
+		} else if body != "" {
+			_, _ = io.WriteString(w, body)
+		}
+	})
+	mux.HandleFunc("GET /v0/stages/{stage_id}/prompt", func(w http.ResponseWriter, r *http.Request) {
+		fb.mu.Lock()
+		fb.promptCalls++
+		if fb.promptErrCount > 0 {
+			fb.promptErrCount--
+			fb.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		s := fb.promptStatus
+		body := fb.promptBody
+		fb.promptReceivedSig = r.Header.Get("X-Fishhawk-Signature")
+		fb.promptReceivedPath = r.URL.Path
+		fb.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(s)
+		if s == http.StatusOK && body == "" {
+			stageID := r.PathValue("stage_id")
+			_ = json.NewEncoder(w).Encode(FetchedPrompt{
+				StageID:    stageID,
+				StageType:  "implement",
+				Prompt:     "test prompt body",
+				PromptHash: hex.EncodeToString(func() []byte { d := sha256.Sum256([]byte("test prompt body")); return d[:] }()),
+			})
+		} else if body != "" {
+			_, _ = io.WriteString(w, body)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return fb, srv
+}
+
+// quickClient returns a Client that retries fast so tests don't
+// pay backoff time. The production defaults are unchanged.
+func quickClient(srv *httptest.Server) *Client {
+	c := New(srv.URL)
+	c.MaxRetries = 3
+	c.Backoff = time.Millisecond
+	return c
+}
+
+// makeKey generates a fresh keypair and pre-loads it into the fake
+// backend's issue response so IssueKey returns a usable pair.
+func makeKey(t *testing.T, fb *fakeBackend) (ed25519.PrivateKey, ed25519.PublicKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	fb.issueResponse = signingKeyResponse{
+		PublicKey:  base64.StdEncoding.EncodeToString(pub),
+		PrivateKey: base64.StdEncoding.EncodeToString(priv),
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(30 * time.Minute),
+	}
+	return priv, pub
+}
+
+func TestIssueKey_HappyPath(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	_, pub := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.IssueKey(context.Background(), "run-abc", 0)
+	if err != nil {
+		t.Fatalf("IssueKey: %v", err)
+	}
+	if got.RunID != "run-abc" {
+		t.Errorf("RunID = %q", got.RunID)
+	}
+	if !bytes.Equal(got.PublicKey, pub) {
+		t.Error("PublicKey did not round-trip")
+	}
+	if len(got.PrivateKey) != ed25519.PrivateKeySize {
+		t.Errorf("PrivateKey len = %d", len(got.PrivateKey))
+	}
+	// Signing with the returned private should verify under the
+	// returned public — round-trip the bytes through a sign / verify.
+	msg := []byte("hello fishhawk")
+	sig := ed25519.Sign(got.PrivateKey, msg)
+	if !ed25519.Verify(got.PublicKey, msg, sig) {
+		t.Error("returned (priv, pub) pair did not round-trip a signature")
+	}
+}
+
+func TestIssueKey_AlreadyIssued(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	fb.issueStatus = http.StatusConflict
+	c := quickClient(srv)
+	_, err := c.IssueKey(context.Background(), "run-x", 0)
+	if !errors.Is(err, ErrAlreadyIssued) {
+		t.Errorf("err = %v, want ErrAlreadyIssued", err)
+	}
+}
+
+func TestIssueKey_NotFound(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	fb.issueStatus = http.StatusNotFound
+	c := quickClient(srv)
+	_, err := c.IssueKey(context.Background(), "run-x", 0)
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestIssueKey_TTLForwarded(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	makeKey(t, fb)
+	c := quickClient(srv)
+	mux := http.NewServeMux()
+	got := make(chan int, 1)
+	mux.HandleFunc("POST /v0/runs/{run_id}/signing-key", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			TTL int `json:"ttl_seconds"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		got <- body.TTL
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(fb.issueResponse)
+	})
+	customSrv := httptest.NewServer(mux)
+	t.Cleanup(customSrv.Close)
+	c.BaseURL = customSrv.URL
+
+	if _, err := c.IssueKey(context.Background(), "run-y", 90*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case v := <-got:
+		if v != 90 {
+			t.Errorf("ttl_seconds = %d, want 90", v)
+		}
+	default:
+		t.Fatal("server did not receive request")
+	}
+}
+
+func TestShipTrace_HappyPath(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	bundle := []byte("gzip-bytes-pretend")
+	res, err := c.ShipTrace(context.Background(), ShipArgs{
+		RunID:      "11111111-2222-3333-4444-555555555555",
+		StageID:    "22222222-3333-4444-5555-666666666666",
+		Variant:    "raw",
+		Bundle:     bundle,
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("ShipTrace: %v", err)
+	}
+	if res.Variant != "raw" {
+		t.Errorf("Variant = %q", res.Variant)
+	}
+	// Backend echoed sha256 of body; compare against ours.
+	expectHash := sha256.Sum256(bundle)
+	if res.ContentHash != hex.EncodeToString(expectHash[:]) {
+		t.Errorf("ContentHash = %q, want %x", res.ContentHash, expectHash)
+	}
+	// Sanity check: the captured signature decodes and verifies.
+	sig, err := hex.DecodeString(fb.receivedSig)
+	if err != nil {
+		t.Fatalf("decode sig: %v", err)
+	}
+	digest := sha256.Sum256(bundle)
+	if !ed25519.Verify(priv.Public().(ed25519.PublicKey), digest[:], sig) {
+		t.Error("captured signature did not verify against priv.Public()")
+	}
+	// Query string carried stage_id + variant.
+	if !strings.Contains(fb.receivedQuery, "stage_id=22222222-3333-4444-5555-666666666666") {
+		t.Errorf("query missing stage_id: %s", fb.receivedQuery)
+	}
+	if !strings.Contains(fb.receivedQuery, "variant=raw") {
+		t.Errorf("query missing variant: %s", fb.receivedQuery)
+	}
+}
+
+func TestShipTrace_RetriesOn500(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.shipErrCount = 2 // 500, 500, then 202
+	c := quickClient(srv)
+
+	_, err := c.ShipTrace(context.Background(), ShipArgs{
+		RunID: "r", StageID: "s", Variant: "raw",
+		Bundle: []byte("b"), PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("ShipTrace: %v", err)
+	}
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if fb.calls != 3 {
+		t.Errorf("calls = %d, want 3 (2 fails + 1 success)", fb.calls)
+	}
+}
+
+func TestShipTrace_ExhaustsRetries(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.shipErrCount = 100 // always 500
+	c := quickClient(srv)
+
+	_, err := c.ShipTrace(context.Background(), ShipArgs{
+		RunID: "r", StageID: "s", Variant: "raw",
+		Bundle: []byte("b"), PrivateKey: priv,
+	})
+	if err == nil {
+		t.Fatal("expected error after exhausted retries")
+	}
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	want := c.MaxRetries + 1
+	if fb.calls != want {
+		t.Errorf("calls = %d, want %d", fb.calls, want)
+	}
+}
+
+func TestShipTrace_401StopsImmediately(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.shipStatus = http.StatusUnauthorized
+	fb.shipBody = `{"error":{"code":"signature_invalid","message":"no"}}`
+	c := quickClient(srv)
+
+	_, err := c.ShipTrace(context.Background(), ShipArgs{
+		RunID: "r", StageID: "s", Variant: "raw",
+		Bundle: []byte("b"), PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrSignatureRejected) {
+		t.Errorf("err = %v, want ErrSignatureRejected", err)
+	}
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if fb.calls != 1 {
+		t.Errorf("calls = %d, want 1 (no retries on 401)", fb.calls)
+	}
+}
+
+func TestShipTrace_404(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.shipStatus = http.StatusNotFound
+	c := quickClient(srv)
+
+	_, err := c.ShipTrace(context.Background(), ShipArgs{
+		RunID: "r", StageID: "s", Variant: "raw",
+		Bundle: []byte("b"), PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestShipTrace_ContextCancellation(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.shipErrCount = 100
+	c := quickClient(srv)
+	c.Backoff = 50 * time.Millisecond
+	c.MaxRetries = 5
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // already done
+
+	_, err := c.ShipTrace(ctx, ShipArgs{
+		RunID: "r", StageID: "s", Variant: "raw",
+		Bundle: []byte("b"), PrivateKey: priv,
+	})
+	if err == nil {
+		t.Fatal("expected error on cancelled context")
+	}
+}
+
+func TestShipTrace_RejectsEmptyBundle(t *testing.T) {
+	c := New("http://nowhere")
+	_, err := c.ShipTrace(context.Background(), ShipArgs{
+		RunID: "r", StageID: "s", Variant: "raw",
+		Bundle: nil, PrivateKey: make(ed25519.PrivateKey, ed25519.PrivateKeySize),
+	})
+	if err == nil || !strings.Contains(err.Error(), "empty bundle") {
+		t.Errorf("err = %v, want empty bundle", err)
+	}
+}
+
+func TestShipTrace_RejectsBadKey(t *testing.T) {
+	c := New("http://nowhere")
+	_, err := c.ShipTrace(context.Background(), ShipArgs{
+		RunID: "r", StageID: "s", Variant: "raw",
+		Bundle: []byte("b"), PrivateKey: ed25519.PrivateKey{0x01},
+	})
+	if err == nil || !strings.Contains(err.Error(), "private key") {
+		t.Errorf("err = %v, want private key length error", err)
+	}
+}
+
+func TestFetchPrompt_HappyPath(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.StageID != "stage-abc" {
+		t.Errorf("StageID = %q", got.StageID)
+	}
+	if got.StageType != "implement" {
+		t.Errorf("StageType = %q", got.StageType)
+	}
+	if got.Prompt == "" {
+		t.Error("Prompt empty")
+	}
+	if len(got.PromptHash) != 64 {
+		t.Errorf("PromptHash len = %d", len(got.PromptHash))
+	}
+
+	// Path was stage-bound; signature was sent.
+	if fb.promptReceivedPath != "/v0/stages/stage-abc/prompt" {
+		t.Errorf("path = %q", fb.promptReceivedPath)
+	}
+	if fb.promptReceivedSig == "" {
+		t.Error("X-Fishhawk-Signature missing")
+	}
+
+	// Signature should verify against the canonical message bytes.
+	digest := sha256.Sum256([]byte("prompt:stage-abc"))
+	sigBytes, decErr := hex.DecodeString(fb.promptReceivedSig)
+	if decErr != nil {
+		t.Fatal(decErr)
+	}
+	if !ed25519.Verify(priv.Public().(ed25519.PublicKey), digest[:], sigBytes) {
+		t.Error("signature does not verify against canonical message")
+	}
+}
+
+// TestFetchPrompt_DecodesScopeFiles confirms the client decodes the
+// backend's scope_files response field into FetchedPrompt.ScopeFiles
+// (#581), preserving path + operation order.
+func TestFetchPrompt_DecodesScopeFiles(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "implement",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"scope_files": [
+			{"path": "backend/internal/server/prompt.go", "operation": "modify"},
+			{"path": "docs/api/v0.md", "operation": "modify"}
+		]
+	}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if len(got.ScopeFiles) != 2 {
+		t.Fatalf("ScopeFiles len = %d, want 2: %+v", len(got.ScopeFiles), got.ScopeFiles)
+	}
+	if got.ScopeFiles[0].Path != "backend/internal/server/prompt.go" || got.ScopeFiles[0].Operation != "modify" {
+		t.Errorf("ScopeFiles[0] = %+v", got.ScopeFiles[0])
+	}
+	if got.ScopeFiles[1].Path != "docs/api/v0.md" {
+		t.Errorf("ScopeFiles[1] = %+v", got.ScopeFiles[1])
+	}
+}
+
+// TestFetchPrompt_DecodesSliceIndex confirms the client decodes the backend's
+// slice_index response field into FetchedPrompt.SliceIndex (ADR-041 / #1141) —
+// the decode half of the cross-module slice_index seam. The runner threads
+// FetchedPrompt.SliceIndex into cfg.sliceIndex (fetchPromptToFile) and routes
+// the child onto fishhawk/run-<parent>/slice-<n>; that field->branch-name half
+// is asserted by TestRun_ImplementStage_DecomposedChild_SliceTwo in the runner
+// command package.
+func TestFetchPrompt_DecodesSliceIndex(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "implement",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"decomposed_from_run_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		"slice_index": 2
+	}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.SliceIndex != 2 {
+		t.Errorf("SliceIndex = %d, want 2", got.SliceIndex)
+	}
+}
+
+// TestFetchPrompt_SliceIndexOmittedWhenAbsent confirms SliceIndex decodes to 0
+// when the backend omits the field (standalone run, or a slice-0 child where
+// omitempty drops it) — the correct value the runner reads for slice 0.
+func TestFetchPrompt_SliceIndexOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.SliceIndex != 0 {
+		t.Errorf("SliceIndex = %d, want 0 when absent", got.SliceIndex)
+	}
+}
+
+// TestFetchPrompt_DecodesCommitAuthor confirms the client decodes the
+// backend's commit_author_name/commit_author_email response fields into
+// FetchedPrompt so App-backed commits attribute to the App's bot (#722).
+func TestFetchPrompt_DecodesCommitAuthor(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "implement",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"commit_author_name": "fishhawk[bot]",
+		"commit_author_email": "41898282+fishhawk[bot]@users.noreply.github.com"
+	}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.CommitAuthorName != "fishhawk[bot]" {
+		t.Errorf("CommitAuthorName = %q, want fishhawk[bot]", got.CommitAuthorName)
+	}
+	if got.CommitAuthorEmail != "41898282+fishhawk[bot]@users.noreply.github.com" {
+		t.Errorf("CommitAuthorEmail = %q", got.CommitAuthorEmail)
+	}
+}
+
+// TestFetchPrompt_CommitAuthorOmittedWhenAbsent confirms the commit
+// author fields decode to empty when the backend omits them (no
+// resolvable App), so the runner falls back to its default bot identity.
+func TestFetchPrompt_CommitAuthorOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.CommitAuthorName != "" || got.CommitAuthorEmail != "" {
+		t.Errorf("commit author = (%q,%q), want empty when absent",
+			got.CommitAuthorName, got.CommitAuthorEmail)
+	}
+}
+
+// TestFetchPrompt_ScopeFilesOmittedWhenAbsent confirms ScopeFiles
+// decodes to nil when the backend omits the field (plan_missing or a
+// non-implement stage), so the runner falls back to `git add -A`.
+func TestFetchPrompt_ScopeFilesOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.ScopeFiles != nil {
+		t.Errorf("ScopeFiles = %+v, want nil when absent", got.ScopeFiles)
+	}
+}
+
+// TestFetchPrompt_DecodesBindingAssertions confirms the client decodes the
+// backend's binding_assertions response field (#1171) into
+// FetchedPrompt.BindingAssertions, preserving type/path/literal order.
+func TestFetchPrompt_DecodesBindingAssertions(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "implement",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"binding_assertions": [
+			{"type": "file_contains", "path": "internal/foo/layout.yaml", "literal": "pad: 3"},
+			{"type": "test_asserts", "path": "internal/foo/foo_test.go", "literal": "TestPadWidth"}
+		]
+	}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if len(got.BindingAssertions) != 2 {
+		t.Fatalf("BindingAssertions len = %d, want 2: %+v", len(got.BindingAssertions), got.BindingAssertions)
+	}
+	if got.BindingAssertions[0] != (BindingAssertion{Type: "file_contains", Path: "internal/foo/layout.yaml", Literal: "pad: 3"}) {
+		t.Errorf("BindingAssertions[0] = %+v", got.BindingAssertions[0])
+	}
+	if got.BindingAssertions[1] != (BindingAssertion{Type: "test_asserts", Path: "internal/foo/foo_test.go", Literal: "TestPadWidth"}) {
+		t.Errorf("BindingAssertions[1] = %+v", got.BindingAssertions[1])
+	}
+}
+
+// TestFetchPrompt_BindingAssertionsOmittedWhenAbsent confirms BindingAssertions
+// decodes to nil when the backend omits the field (no declared assertions, or a
+// non-implement stage), so the runner's binding-assertion gate is a no-op —
+// byte-identical to behavior before #1171.
+func TestFetchPrompt_BindingAssertionsOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.BindingAssertions != nil {
+		t.Errorf("BindingAssertions = %+v, want nil when absent", got.BindingAssertions)
+	}
+}
+
+// TestFetchPrompt_DecodesScopeExemptions confirms the client decodes the
+// backend's scope_exemptions response field (#1229) into
+// FetchedPrompt.ScopeExemptions, preserving path/reason order.
+func TestFetchPrompt_DecodesScopeExemptions(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "implement",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"scope_exemptions": [
+			{"path": "backend/internal/server/recover.go", "reason": "interface unchanged, no edit needed"},
+			{"path": "docs/api/v0.md", "reason": "prose already current"}
+		]
+	}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if len(got.ScopeExemptions) != 2 {
+		t.Fatalf("ScopeExemptions len = %d, want 2: %+v", len(got.ScopeExemptions), got.ScopeExemptions)
+	}
+	if got.ScopeExemptions[0] != (ScopeExemption{Path: "backend/internal/server/recover.go", Reason: "interface unchanged, no edit needed"}) {
+		t.Errorf("ScopeExemptions[0] = %+v", got.ScopeExemptions[0])
+	}
+	if got.ScopeExemptions[1] != (ScopeExemption{Path: "docs/api/v0.md", Reason: "prose already current"}) {
+		t.Errorf("ScopeExemptions[1] = %+v", got.ScopeExemptions[1])
+	}
+}
+
+// TestFetchPrompt_ScopeExemptionsOmittedWhenAbsent confirms ScopeExemptions
+// decodes to nil when the backend omits the field (every non-recovery run), so
+// the runner's scope-completeness gate keeps the strict #1151 default —
+// byte-identical to behavior before #1229.
+func TestFetchPrompt_ScopeExemptionsOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.ScopeExemptions != nil {
+		t.Errorf("ScopeExemptions = %+v, want nil when absent", got.ScopeExemptions)
+	}
+}
+
+// TestFetchPrompt_DecodesImplementModel confirms the client decodes the
+// backend's implement_model response field (#1013) into
+// FetchedPrompt.ImplementModel, the wire value the runner pins onto the agent
+// spawn as --model.
+func TestFetchPrompt_DecodesImplementModel(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "implement",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"implement_model": "claude-opus-4-8"
+	}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.ImplementModel != "claude-opus-4-8" {
+		t.Errorf("ImplementModel = %q, want %q", got.ImplementModel, "claude-opus-4-8")
+	}
+}
+
+// TestFetchPrompt_ImplementModelOmittedWhenAbsent confirms ImplementModel
+// decodes to the empty string when the backend omits the field (no rung of the
+// implement-model ladder supplied a model — the common case), so the runner
+// leaves agent.Invocation.Model unset and spawns on the adapter default —
+// byte-identical to behavior before #1013 wired the routing.
+func TestFetchPrompt_ImplementModelOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.ImplementModel != "" {
+		t.Errorf("ImplementModel = %q, want empty when absent", got.ImplementModel)
+	}
+}
+
+// TestFetchPrompt_DecodesPlanModel confirms the client decodes the backend's
+// plan_model response field (#1416) into FetchedPrompt.PlanModel, the wire value
+// the runner pins onto a plan-stage agent spawn as --model.
+func TestFetchPrompt_DecodesPlanModel(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "plan",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"plan_model": "claude-opus-4-8"
+	}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.PlanModel != "claude-opus-4-8" {
+		t.Errorf("PlanModel = %q, want %q", got.PlanModel, "claude-opus-4-8")
+	}
+}
+
+// TestFetchPrompt_PlanModelOmittedWhenAbsent confirms PlanModel decodes to the
+// empty string when the backend omits the field (no rung of the plan-model
+// ladder supplied a model — the common case), so the runner leaves
+// agent.Invocation.Model unset and spawns the plan agent on the adapter default
+// — byte-identical to behavior before #1416 wired the routing.
+func TestFetchPrompt_PlanModelOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.PlanModel != "" {
+		t.Errorf("PlanModel = %q, want empty when absent", got.PlanModel)
+	}
+}
+
+// TestBindingAssertions_BackendEmitRunnerDecodeRoundTrip pins the backend
+// prompt-response binding_assertions JSON serialization against this package's
+// FetchedPrompt decoder (#1171 approval condition 1), the binding-assertion
+// analogue of the gateevidence↔bundle wire-contract test. The backend's
+// server.bindingAssertion struct serializes with the json tags
+// type/path/literal; backendBindingAssertion below replicates that exact shape
+// (a runner test cannot import the backend module without inverting the
+// dependency, so the tags are mirrored here and pinned). Marshalling the
+// backend shape and decoding it through FetchedPrompt must reproduce the
+// declaration field-for-field; a silent zero value means a tag drifted across
+// the module boundary that per-side unit tests cannot catch.
+func TestBindingAssertions_BackendEmitRunnerDecodeRoundTrip(t *testing.T) {
+	// Mirror of backend server.bindingAssertion (json: type/path/literal).
+	type backendBindingAssertion struct {
+		Type    string `json:"type"`
+		Path    string `json:"path"`
+		Literal string `json:"literal"`
+	}
+	// Mirror of the relevant subset of the backend's promptResponse: the
+	// binding_assertions field carries the slice with omitempty, exactly as
+	// the runner's FetchedPrompt expects it.
+	type backendPromptResponse struct {
+		StageID           string                    `json:"stage_id"`
+		StageType         string                    `json:"stage_type"`
+		Prompt            string                    `json:"prompt"`
+		PromptHash        string                    `json:"prompt_hash"`
+		BindingAssertions []backendBindingAssertion `json:"binding_assertions,omitempty"`
+	}
+
+	emitted := backendPromptResponse{
+		StageID:    "stage-xyz",
+		StageType:  "implement",
+		Prompt:     "p",
+		PromptHash: "h",
+		BindingAssertions: []backendBindingAssertion{
+			{Type: "file_contains", Path: "docs/api/v0.md", Literal: "binding_assertions"},
+			{Type: "test_asserts", Path: "backend/internal/server/approvals_test.go", Literal: "TestApprove_RecordsBindingAssertions"},
+		},
+	}
+	wire, err := json.Marshal(emitted)
+	if err != nil {
+		t.Fatalf("marshal backend prompt-response: %v", err)
+	}
+
+	var decoded FetchedPrompt
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatalf("decode into FetchedPrompt: %v", err)
+	}
+	if len(decoded.BindingAssertions) != len(emitted.BindingAssertions) {
+		t.Fatalf("decoded %d assertions, want %d (wire: %s)",
+			len(decoded.BindingAssertions), len(emitted.BindingAssertions), wire)
+	}
+	for i, want := range emitted.BindingAssertions {
+		got := decoded.BindingAssertions[i]
+		if got.Type != want.Type || got.Path != want.Path || got.Literal != want.Literal {
+			t.Errorf("assertion[%d] = %+v, want {%s %s %s} — wire tag drift",
+				i, got, want.Type, want.Path, want.Literal)
+		}
+	}
+
+	// And the reverse: the runner's BindingAssertion must marshal back to the
+	// same wire keys, so the contract holds in both directions.
+	reMarshaled, err := json.Marshal(decoded.BindingAssertions[0])
+	if err != nil {
+		t.Fatalf("marshal runner BindingAssertion: %v", err)
+	}
+	var backFromRunner backendBindingAssertion
+	if err := json.Unmarshal(reMarshaled, &backFromRunner); err != nil {
+		t.Fatalf("decode runner-marshaled assertion into backend shape: %v", err)
+	}
+	if backFromRunner != emitted.BindingAssertions[0] {
+		t.Errorf("runner→backend re-decode = %+v, want %+v", backFromRunner, emitted.BindingAssertions[0])
+	}
+}
+
+// TestFetchPrompt_DecodesFixup confirms the client decodes the backend's
+// fixup/fixup_branch response fields (#762) so the runner routes a fix-up
+// pass's commit onto the existing PR branch.
+func TestFetchPrompt_DecodesFixup(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "implement",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"fixup": true,
+		"fixup_branch": "fishhawk/run-aaaaaaaa/stage-bbbbbbbb",
+		"fixup_expected_head_sha": "cafe000000000000000000000000000000000000"
+	}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if !got.Fixup {
+		t.Error("Fixup = false, want true")
+	}
+	if got.FixupBranch != "fishhawk/run-aaaaaaaa/stage-bbbbbbbb" {
+		t.Errorf("FixupBranch = %q", got.FixupBranch)
+	}
+	if got.FixupExpectedHeadSHA != "cafe000000000000000000000000000000000000" {
+		t.Errorf("FixupExpectedHeadSHA = %q, want the advertised recorded head (#967)", got.FixupExpectedHeadSHA)
+	}
+}
+
+// TestFetchPrompt_FixupOmittedWhenAbsent confirms the fix-up fields decode
+// to their zero values when the backend omits them (a normal implement
+// stage), so branch routing falls through to the per-stage branch.
+func TestFetchPrompt_FixupOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.Fixup || got.FixupBranch != "" || got.FixupExpectedHeadSHA != "" {
+		t.Errorf("fixup = (%t,%q,%q), want (false,\"\",\"\") when absent",
+			got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA)
+	}
+}
+
+// TestFetchPrompt_DecodesApplyPatches asserts the runner consumes the #1165
+// fixup_apply_patches apply-list — the consume end of the server-serves ->
+// runner-applies seam.
+func TestFetchPrompt_DecodesApplyPatches(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "implement",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"fixup": true,
+		"fixup_branch": "fishhawk/run-aaaaaaaa",
+		"fixup_apply_patches": [{"patch": "diff-one"}, {"patch": "diff-two"}]
+	}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "stage-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if len(got.FixupApplyPatches) != 2 {
+		t.Fatalf("FixupApplyPatches len = %d, want 2", len(got.FixupApplyPatches))
+	}
+	if got.FixupApplyPatches[0].Patch != "diff-one" || got.FixupApplyPatches[1].Patch != "diff-two" {
+		t.Errorf("FixupApplyPatches = %+v, want the two diffs verbatim", got.FixupApplyPatches)
+	}
+}
+
+// TestFetchPrompt_ApplyPatchesOmittedWhenAbsent confirms a non-eligible fix-up
+// (or older backend) leaves the apply-list empty, so the runner takes the agent
+// path — byte-identical to pre-#1165.
+func TestFetchPrompt_ApplyPatchesOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{"stage_id":"stage-abc","stage_type":"implement","prompt":"p","prompt_hash":"h","fixup":true,"fixup_branch":"b"}`
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID: "stage-abc", PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if len(got.FixupApplyPatches) != 0 {
+		t.Errorf("FixupApplyPatches = %+v, want empty when absent", got.FixupApplyPatches)
+	}
+}
+
+func TestFetchPrompt_SignatureRejected(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptStatus = http.StatusUnauthorized
+	fb.promptBody = `{"code":"signature_invalid"}`
+	c := quickClient(srv)
+
+	_, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID: "s", PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrSignatureRejected) {
+		t.Errorf("err = %v, want ErrSignatureRejected", err)
+	}
+}
+
+func TestFetchPrompt_NotFound(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptStatus = http.StatusNotFound
+	c := quickClient(srv)
+
+	_, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID: "s", PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestFetchPrompt_UnsupportedStage(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptStatus = http.StatusNotImplemented
+	c := quickClient(srv)
+
+	_, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID: "s", PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrUnsupportedStage) {
+		t.Errorf("err = %v, want ErrUnsupportedStage", err)
+	}
+}
+
+func TestFetchPrompt_RetriesOn5xx(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptErrCount = 2 // two 500s, then OK
+	c := quickClient(srv)
+
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID: "s", PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.Prompt == "" {
+		t.Error("Prompt empty after retry success")
+	}
+	if fb.promptCalls != 3 {
+		t.Errorf("expected 3 calls (2 retries + success), got %d", fb.promptCalls)
+	}
+}
+
+func TestFetchPrompt_RejectsEmptyStageID(t *testing.T) {
+	c := New("http://nowhere")
+	_, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "",
+		PrivateKey: make(ed25519.PrivateKey, ed25519.PrivateKeySize),
+	})
+	if err == nil || !strings.Contains(err.Error(), "stage id") {
+		t.Errorf("err = %v, want stage id error", err)
+	}
+}
+
+func TestFetchPrompt_RejectsBadKey(t *testing.T) {
+	c := New("http://nowhere")
+	_, err := c.FetchPrompt(context.Background(), FetchPromptArgs{
+		StageID:    "s",
+		PrivateKey: ed25519.PrivateKey{0x01},
+	})
+	if err == nil || !strings.Contains(err.Error(), "private key") {
+		t.Errorf("err = %v, want private key length error", err)
+	}
+}
+
+// --- FetchMCPToken (E19.8 / #348) ---
+
+func TestFetchMCPToken_HappyPath(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	var receivedSig string
+	var receivedBody []byte
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v0/runs/{run_id}/mcp-token", func(w http.ResponseWriter, r *http.Request) {
+		receivedSig = r.Header.Get("X-Fishhawk-Signature")
+		receivedBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(FetchMCPTokenResult{
+			Token:     "fhm_serverissued",
+			TokenID:   "tok-123",
+			RunID:     r.PathValue("run_id"),
+			ExpiresAt: time.Now().Add(time.Hour),
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+
+	got, err := c.FetchMCPToken(context.Background(), FetchMCPTokenArgs{
+		RunID:      "run-abc",
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("FetchMCPToken: %v", err)
+	}
+	if got.Token != "fhm_serverissued" {
+		t.Errorf("Token = %q", got.Token)
+	}
+	if got.RunID != "run-abc" {
+		t.Errorf("RunID = %q", got.RunID)
+	}
+	if receivedSig == "" {
+		t.Error("server didn't see X-Fishhawk-Signature")
+	}
+	// Verify the signature against the body the server received.
+	sigBytes, decErr := hex.DecodeString(receivedSig)
+	if decErr != nil {
+		t.Fatal(decErr)
+	}
+	digest := sha256.Sum256(receivedBody)
+	if !ed25519.Verify(pub, digest[:], sigBytes) {
+		t.Error("signature does not verify against received body digest")
+	}
+}
+
+func TestFetchMCPToken_SignatureRejected(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v0/runs/{run_id}/mcp-token", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"code":"signature_invalid"}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+
+	_, err := c.FetchMCPToken(context.Background(), FetchMCPTokenArgs{
+		RunID: "run-abc", PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrSignatureRejected) {
+		t.Errorf("err = %v, want ErrSignatureRejected", err)
+	}
+}
+
+func TestFetchMCPToken_NotFound(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v0/runs/{run_id}/mcp-token", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+
+	_, err := c.FetchMCPToken(context.Background(), FetchMCPTokenArgs{
+		RunID: "run-abc", PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestFetchMCPToken_RejectsEmptyRunID(t *testing.T) {
+	c := New("http://nowhere")
+	_, err := c.FetchMCPToken(context.Background(), FetchMCPTokenArgs{
+		RunID: "", PrivateKey: make(ed25519.PrivateKey, ed25519.PrivateKeySize),
+	})
+	if err == nil || !strings.Contains(err.Error(), "run_id") {
+		t.Errorf("err = %v, want run_id error", err)
+	}
+}
+
+func TestFetchMCPToken_RejectsBadKey(t *testing.T) {
+	c := New("http://nowhere")
+	_, err := c.FetchMCPToken(context.Background(), FetchMCPTokenArgs{
+		RunID:      "run-abc",
+		PrivateKey: ed25519.PrivateKey{0x01},
+	})
+	if err == nil || !strings.Contains(err.Error(), "private key") {
+		t.Errorf("err = %v, want private key length error", err)
+	}
+}
+
+// canonicalScopeAmendmentsJSON is the wire fixture for GET
+// /v0/runs/{run_id}/scope-amendments, matching the backend's
+// scopeAmendmentListResponse shape (backend/internal/server/
+// scope_amendment.go). The runner e2e in cmd/fishhawk-runner/
+// main_test.go serves the same canonical shape so the seam is pinned
+// from both sides (#618 cross-boundary test rule).
+const canonicalScopeAmendmentsJSON = `{
+  "items": [
+    {
+      "id": "0b54f9f3-0c83-4f6e-9c6e-1a54a3b1a001",
+      "run_id": "run-abc",
+      "stage_id": "0b54f9f3-0c83-4f6e-9c6e-1a54a3b1a002",
+      "paths": [
+        {"path": "pkg/extra.go", "operation": "modify"},
+        {"path": "pkg/newfile.go", "operation": "create"}
+      ],
+      "reason": "the seam needs these",
+      "status": "approved",
+      "decision_reason": "ok",
+      "decided_by": "github:operator",
+      "requested_at": "2026-06-10T12:00:00Z",
+      "decided_at": "2026-06-10T12:01:00Z"
+    },
+    {
+      "id": "0b54f9f3-0c83-4f6e-9c6e-1a54a3b1a003",
+      "run_id": "run-abc",
+      "stage_id": "0b54f9f3-0c83-4f6e-9c6e-1a54a3b1a002",
+      "paths": [{"path": "pkg/denied.go", "operation": "modify"}],
+      "reason": "nope",
+      "status": "denied",
+      "decision_reason": "out of bounds",
+      "decided_by": "github:operator",
+      "requested_at": "2026-06-10T12:02:00Z",
+      "decided_at": "2026-06-10T12:03:00Z"
+    }
+  ]
+}`
+
+func TestFetchScopeAmendments_HappyPath(t *testing.T) {
+	var receivedAuth string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v0/runs/{run_id}/scope-amendments", func(w http.ResponseWriter, r *http.Request) {
+		receivedAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, canonicalScopeAmendmentsJSON)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+
+	got, err := c.FetchScopeAmendments(context.Background(), FetchScopeAmendmentsArgs{
+		RunID:    "run-abc",
+		MCPToken: "fhm_runnerheld",
+	})
+	if err != nil {
+		t.Fatalf("FetchScopeAmendments: %v", err)
+	}
+	if receivedAuth != "Bearer fhm_runnerheld" {
+		t.Errorf("Authorization = %q, want the run-bound fhm_ bearer", receivedAuth)
+	}
+	if len(got) != 2 {
+		t.Fatalf("items = %d, want 2", len(got))
+	}
+	if got[0].Status != "approved" || len(got[0].Paths) != 2 ||
+		got[0].Paths[1].Operation != "create" || got[0].Paths[1].Path != "pkg/newfile.go" {
+		t.Errorf("approved item decoded wrong: %+v", got[0])
+	}
+	if got[1].Status != "denied" || got[1].DecisionReason != "out of bounds" {
+		t.Errorf("denied item decoded wrong: %+v", got[1])
+	}
+}
+
+func TestFetchScopeAmendments_Non200(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v0/runs/{run_id}/scope-amendments", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":{"code":"cross_run_scope_amendment"}}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+
+	_, err := c.FetchScopeAmendments(context.Background(), FetchScopeAmendmentsArgs{
+		RunID: "run-abc", MCPToken: "fhm_x",
+	})
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Errorf("err = %v, want status error carrying 403", err)
+	}
+}
+
+func TestFetchScopeAmendments_NotFound(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v0/runs/{run_id}/scope-amendments", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+
+	_, err := c.FetchScopeAmendments(context.Background(), FetchScopeAmendmentsArgs{
+		RunID: "run-abc", MCPToken: "fhm_x",
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestFetchScopeAmendments_RejectsMissingInputs(t *testing.T) {
+	c := New("http://nowhere")
+	if _, err := c.FetchScopeAmendments(context.Background(), FetchScopeAmendmentsArgs{MCPToken: "fhm_x"}); err == nil || !strings.Contains(err.Error(), "run_id") {
+		t.Errorf("err = %v, want run_id error", err)
+	}
+	if _, err := c.FetchScopeAmendments(context.Background(), FetchScopeAmendmentsArgs{RunID: "run-abc"}); err == nil || !strings.Contains(err.Error(), "mcp token") {
+		t.Errorf("err = %v, want mcp token error", err)
+	}
+}
+
+// runLineageServer spins a httptest server whose GET /v0/runs/{run_id}
+// returns body for any run id, and returns a Client pointed at it.
+func runLineageServer(t *testing.T, status int, body string) *Client {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v0/runs/{run_id}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return New(srv.URL)
+}
+
+func TestRunLineageComplete_True(t *testing.T) {
+	c := runLineageServer(t, http.StatusOK, `{"id":"r","lineage_complete":true}`)
+	ok, err := c.RunLineageComplete(context.Background(), "run-abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Errorf("complete = false, want true")
+	}
+}
+
+func TestRunLineageComplete_False(t *testing.T) {
+	c := runLineageServer(t, http.StatusOK, `{"id":"r","lineage_complete":false}`)
+	ok, err := c.RunLineageComplete(context.Background(), "run-abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Errorf("complete = true, want false")
+	}
+}
+
+// TestRunLineageComplete_FieldAbsent asserts an older backend that omits
+// lineage_complete decodes to false (not reclaimable) rather than erroring.
+func TestRunLineageComplete_FieldAbsent(t *testing.T) {
+	c := runLineageServer(t, http.StatusOK, `{"id":"r","state":"running"}`)
+	ok, err := c.RunLineageComplete(context.Background(), "run-abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Errorf("complete = true, want false when field absent")
+	}
+}
+
+func TestRunLineageComplete_NotFound(t *testing.T) {
+	c := runLineageServer(t, http.StatusNotFound, `{"error":"run_not_found"}`)
+	if _, err := c.RunLineageComplete(context.Background(), "run-abc"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRunLineageComplete_RejectsEmptyRunID(t *testing.T) {
+	c := New("http://unused")
+	if _, err := c.RunLineageComplete(context.Background(), ""); err == nil {
+		t.Errorf("want error on empty run id")
+	}
+}
+
+// TestShipPullRequest_ScopeCompletenessPark pins the #1231 park-report wire
+// shape: Outcome=="scope_completeness_parked" signs and ships the held commit's
+// branch/SHAs + the gate-verified tree + the missing declared paths so the
+// backend can record the park payload and transition the implement stage to
+// awaiting_scope_decision. Asserts the field-for-field body the runner owns and
+// that the signature verifies against exactly those bytes.
+func TestShipPullRequest_ScopeCompletenessPark(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	var receivedSig string
+	var receivedBody []byte
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v0/runs/{run_id}/pull-request", func(w http.ResponseWriter, r *http.Request) {
+		receivedSig = r.Header.Get("X-Fishhawk-Signature")
+		receivedBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(ShipPullRequestResult{ID: "art-1", StageID: r.URL.Query().Get("stage_id")})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+
+	_, err := c.ShipPullRequest(context.Background(), ShipPullRequestArgs{
+		RunID:        "run-abc",
+		StageID:      "stage-xyz",
+		PrivateKey:   priv,
+		Outcome:      "scope_park",
+		Branch:       "fishhawk/run-abc/stage-xyz",
+		HeadSHA:      "deadbeef",
+		BaseSHA:      "feedface",
+		TreeSHA:      "treesha1",
+		MissingPaths: []string{"backend/internal/run/run.go", "docs/api/v0.md"},
+	})
+	if err != nil {
+		t.Fatalf("ShipPullRequest park: %v", err)
+	}
+	var got pullRequestScopeParkBody
+	if uerr := json.Unmarshal(receivedBody, &got); uerr != nil {
+		t.Fatalf("decode park body: %v", uerr)
+	}
+	want := pullRequestScopeParkBody{
+		Outcome:      "scope_park",
+		Branch:       "fishhawk/run-abc/stage-xyz",
+		HeadSHA:      "deadbeef",
+		BaseSHA:      "feedface",
+		TreeSHA:      "treesha1",
+		MissingPaths: []string{"backend/internal/run/run.go", "docs/api/v0.md"},
+	}
+	if got.Outcome != want.Outcome || got.Branch != want.Branch || got.HeadSHA != want.HeadSHA ||
+		got.BaseSHA != want.BaseSHA || got.TreeSHA != want.TreeSHA ||
+		len(got.MissingPaths) != 2 || got.MissingPaths[0] != want.MissingPaths[0] || got.MissingPaths[1] != want.MissingPaths[1] {
+		t.Errorf("park body = %+v, want %+v", got, want)
+	}
+	// Lock the parity-critical raw wire keys against the backend's scope_park
+	// decode (slice 1): the outcome discriminator and the verified_tree_sha tag.
+	// A drift to a different outcome string or to "tree_sha" would silently fail
+	// the backend's park-report parse — exactly what per-side decode tests with a
+	// shared struct miss.
+	raw := string(receivedBody)
+	if !strings.Contains(raw, `"outcome":"scope_park"`) {
+		t.Errorf("wire body must carry outcome=scope_park: %s", raw)
+	}
+	if !strings.Contains(raw, `"verified_tree_sha":"treesha1"`) || strings.Contains(raw, `"tree_sha":`) {
+		t.Errorf("wire body must carry verified_tree_sha (not tree_sha): %s", raw)
+	}
+	// The signature verifies against exactly the bytes the server received.
+	sigBytes, decErr := hex.DecodeString(receivedSig)
+	if decErr != nil {
+		t.Fatal(decErr)
+	}
+	digest := sha256.Sum256(receivedBody)
+	if !ed25519.Verify(pub, digest[:], sigBytes) {
+		t.Error("signature does not verify against received park body digest")
+	}
+}
+
+// TestFetchPrompt_DecodesOpenPRFromHeldCommit confirms the client decodes the
+// backend's exempt-resolution fields (#1231) into the FetchedPrompt zero-re-run
+// signal. The runner keys its agent-skip + open-PR-from-held-commit branch off
+// these, so a tag drift across the module boundary must fail here.
+func TestFetchPrompt_DecodesOpenPRFromHeldCommit(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "implement",
+		"prompt": "p",
+		"prompt_hash": "h",
+		"open_pr_from_held_commit": true,
+		"held_commit_sha": "deadbeef",
+		"held_commit_branch": "fishhawk/run-abc/stage-xyz"
+	}`
+	c := quickClient(srv)
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{StageID: "stage-abc", PrivateKey: priv})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if !got.OpenPRFromHeldCommit || got.HeldCommitSHA != "deadbeef" || got.HeldCommitBranch != "fishhawk/run-abc/stage-xyz" {
+		t.Errorf("held-commit fields = %t/%q/%q, want true/deadbeef/fishhawk/run-abc/stage-xyz",
+			got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch)
+	}
+}
+
+// TestFetchPrompt_OpenPRFromHeldCommitOmittedWhenAbsent confirms the exempt
+// fields default to false/empty on every non-exempt dispatch (byte-identical to
+// pre-#1231 behavior), so the runner never mistakes an ordinary implement
+// dispatch for the zero-re-run path.
+func TestFetchPrompt_OpenPRFromHeldCommitOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{StageID: "stage-abc", PrivateKey: priv})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.OpenPRFromHeldCommit || got.HeldCommitSHA != "" || got.HeldCommitBranch != "" {
+		t.Errorf("exempt fields must default false/empty, got %t/%q/%q",
+			got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch)
+	}
+}
+
+// acceptanceFakeBackend mounts a /v0/runs/{run_id}/acceptance handler
+// with configurable response shape (E31.7 / #1535). Separate from
+// fakeBackend so the per-test plumbing stays focused, mirroring
+// planFakeBackend.
+type acceptanceFakeBackend struct {
+	mu sync.Mutex
+
+	// status drives the response code once errCount is exhausted.
+	status int
+	// body overrides the response body. Empty + 201/200 synthesizes
+	// a plausible ShipAcceptanceResult.
+	body string
+	// errCount forces N consecutive 500s before falling through to
+	// status — for testing retry behavior.
+	errCount int
+	// idempotent is set on the synthesized body when status==200.
+	idempotent bool
+
+	receivedBody []byte
+	receivedSig  string
+	receivedPath string
+	calls        int
+}
+
+func newAcceptanceFakeBackend(t *testing.T) (*acceptanceFakeBackend, *httptest.Server) {
+	t.Helper()
+	af := &acceptanceFakeBackend{status: http.StatusCreated}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v0/runs/{run_id}/acceptance", func(w http.ResponseWriter, r *http.Request) {
+		af.mu.Lock()
+		af.calls++
+		if af.errCount > 0 {
+			af.errCount--
+			af.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		s := af.status
+		body := af.body
+		idem := af.idempotent
+		raw, _ := io.ReadAll(r.Body)
+		af.receivedBody = raw
+		af.receivedSig = r.Header.Get("X-Fishhawk-Signature")
+		af.receivedPath = r.URL.Path
+		af.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(s)
+		if (s == http.StatusCreated || s == http.StatusOK) && body == "" {
+			var acc struct {
+				Verdict     string `json:"verdict"`
+				FailureMode string `json:"failure_mode"`
+			}
+			_ = json.Unmarshal(raw, &acc)
+			_ = json.NewEncoder(w).Encode(ShipAcceptanceResult{
+				ID:          "00000000-0000-0000-0000-000000000ccc",
+				StageID:     r.URL.Query().Get("stage_id"),
+				ContentHash: hex.EncodeToString(func() []byte { d := sha256.Sum256(raw); return d[:] }()),
+				Verdict:     acc.Verdict,
+				FailureMode: acc.FailureMode,
+				Idempotent:  idem,
+			})
+		} else if body != "" {
+			_, _ = io.WriteString(w, body)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return af, srv
+}
+
+func TestShipAcceptance_HappyPath_Created(t *testing.T) {
+	af, srv := newAcceptanceFakeBackend(t)
+	c := quickClient(srv)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}]}`)
+
+	res, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID:      "run-abc",
+		StageID:    "stage-xyz",
+		Body:       body,
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("ShipAcceptance: %v", err)
+	}
+	if res.Verdict != "passed" {
+		t.Errorf("verdict = %q, want passed", res.Verdict)
+	}
+	if res.Idempotent {
+		t.Error("expected Idempotent=false on 201")
+	}
+	if !bytes.Equal(af.receivedBody, body) {
+		t.Errorf("backend received body %q, want %q", af.receivedBody, body)
+	}
+	if af.receivedPath != "/v0/runs/run-abc/acceptance" {
+		t.Errorf("path = %q", af.receivedPath)
+	}
+	// The signature must verify against sha256(body) with the run key —
+	// the same message the backend's signing.ComputeMessage derives.
+	sig, err := hex.DecodeString(af.receivedSig)
+	if err != nil {
+		t.Fatalf("signature not hex: %v", err)
+	}
+	digest := sha256.Sum256(body)
+	if !ed25519.Verify(priv.Public().(ed25519.PublicKey), digest[:], sig) {
+		t.Error("X-Fishhawk-Signature does not verify against sha256(body)")
+	}
+}
+
+func TestShipAcceptance_Idempotent200(t *testing.T) {
+	af, srv := newAcceptanceFakeBackend(t)
+	af.status = http.StatusOK
+	af.idempotent = true
+	c := quickClient(srv)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	res, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID: "run-abc", StageID: "stage-xyz",
+		Body:       []byte(`{"verdict":"passed"}`),
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("ShipAcceptance: %v", err)
+	}
+	if !res.Idempotent {
+		t.Error("expected Idempotent=true on 200 replay")
+	}
+}
+
+func TestShipAcceptance_AcceptanceInvalid_400(t *testing.T) {
+	af, srv := newAcceptanceFakeBackend(t)
+	af.status = http.StatusBadRequest
+	af.body = `{"error":"acceptance_invalid","message":"acceptance body missing or malformed fields"}`
+	c := quickClient(srv)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	_, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID: "run-abc", StageID: "stage-xyz",
+		Body:       []byte(`{"verdict":"nope"}`),
+		PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrAcceptanceInvalid) {
+		t.Fatalf("err = %v, want ErrAcceptanceInvalid", err)
+	}
+	if af.calls != 1 {
+		t.Errorf("calls = %d, want 1 (400 is permanent, never retried)", af.calls)
+	}
+}
+
+func TestShipAcceptance_PlainBadRequest_NotTyped(t *testing.T) {
+	af, srv := newAcceptanceFakeBackend(t)
+	af.status = http.StatusBadRequest
+	af.body = `{"error":"validation_failed","message":"stage_id query parameter must be a valid UUID"}`
+	c := quickClient(srv)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	_, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID: "run-abc", StageID: "not-a-uuid",
+		Body:       []byte(`{"verdict":"passed"}`),
+		PrivateKey: priv,
+	})
+	if err == nil || errors.Is(err, ErrAcceptanceInvalid) {
+		t.Fatalf("err = %v, want a plain (non-ErrAcceptanceInvalid) error", err)
+	}
+	_ = af
+}
+
+func TestShipAcceptance_SignatureRejected_401(t *testing.T) {
+	af, srv := newAcceptanceFakeBackend(t)
+	af.status = http.StatusUnauthorized
+	af.body = `{"error":"signature_invalid","message":"X-Fishhawk-Signature did not verify"}`
+	c := quickClient(srv)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	_, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID: "run-abc", StageID: "stage-xyz",
+		Body:       []byte(`{"verdict":"passed"}`),
+		PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrSignatureRejected) {
+		t.Fatalf("err = %v, want ErrSignatureRejected", err)
+	}
+	if af.calls != 1 {
+		t.Errorf("calls = %d, want 1 (401 is permanent, never retried)", af.calls)
+	}
+}
+
+func TestShipAcceptance_NotFound_404(t *testing.T) {
+	af, srv := newAcceptanceFakeBackend(t)
+	af.status = http.StatusNotFound
+	c := quickClient(srv)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	_, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID: "run-abc", StageID: "stage-xyz",
+		Body:       []byte(`{"verdict":"passed"}`),
+		PrivateKey: priv,
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if af.calls != 1 {
+		t.Errorf("calls = %d, want 1 (404 is permanent, never retried)", af.calls)
+	}
+}
+
+func TestShipAcceptance_RetriesOn5xxThenSucceeds(t *testing.T) {
+	af, srv := newAcceptanceFakeBackend(t)
+	af.errCount = 2
+	c := quickClient(srv)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	res, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID: "run-abc", StageID: "stage-xyz",
+		Body:       []byte(`{"verdict":"passed"}`),
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("ShipAcceptance after transient 5xx: %v", err)
+	}
+	if res.Verdict != "passed" {
+		t.Errorf("verdict = %q", res.Verdict)
+	}
+	if af.calls != 3 {
+		t.Errorf("calls = %d, want 3 (two 500s then success)", af.calls)
+	}
+}
+
+func TestShipAcceptance_5xxExhaustedIsError(t *testing.T) {
+	af, srv := newAcceptanceFakeBackend(t)
+	af.errCount = 100 // more than MaxRetries+1
+	c := quickClient(srv)
+	c.MaxRetries = 2
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	_, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID: "run-abc", StageID: "stage-xyz",
+		Body:       []byte(`{"verdict":"passed"}`),
+		PrivateKey: priv,
+	})
+	if err == nil || !strings.Contains(err.Error(), "exhausted retries") {
+		t.Fatalf("err = %v, want exhausted-retries error", err)
+	}
+	if af.calls != 3 {
+		t.Errorf("calls = %d, want 3 (initial + 2 retries)", af.calls)
+	}
+}
+
+func TestShipAcceptance_RejectsEmptyBodyAndBadKey(t *testing.T) {
+	_, srv := newAcceptanceFakeBackend(t)
+	c := quickClient(srv)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	if _, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID: "r", StageID: "s", Body: nil, PrivateKey: priv,
+	}); err == nil {
+		t.Error("empty body must be rejected")
+	}
+	if _, err := c.ShipAcceptance(context.Background(), ShipAcceptanceArgs{
+		RunID: "r", StageID: "s", Body: []byte(`{"verdict":"passed"}`), PrivateKey: []byte("short"),
+	}); err == nil {
+		t.Error("bad key length must be rejected")
+	}
+}
+
+// TestFetchPrompt_DecodesAcceptanceFields locks the E31.7 / #1535 wire
+// contract: egress_target_hosts + acceptance_criteria_ids round-trip
+// the acceptance-stage prompt response onto FetchedPrompt by tag, plus
+// the E31.18 / #1569 acceptance_expected_head_sha merge-candidate
+// identity the pre-spawn target gate consumes.
+func TestFetchPrompt_DecodesAcceptanceFields(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "acceptance",
+		"prompt": "validate the thing",
+		"prompt_hash": "beef",
+		"egress_target_hosts": ["staging.example.com", "staging.example.com:8443"],
+		"acceptance_criteria_ids": ["AC1", "AC2"],
+		"acceptance_expected_head_sha": "bbbb111111111111111111111111111111111111"
+	}`
+	c := quickClient(srv)
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{StageID: "stage-abc", PrivateKey: priv})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	wantHosts := []string{"staging.example.com", "staging.example.com:8443"}
+	if len(got.EgressTargetHosts) != 2 || got.EgressTargetHosts[0] != wantHosts[0] || got.EgressTargetHosts[1] != wantHosts[1] {
+		t.Errorf("EgressTargetHosts = %v, want %v", got.EgressTargetHosts, wantHosts)
+	}
+	if len(got.AcceptanceCriteriaIDs) != 2 || got.AcceptanceCriteriaIDs[0] != "AC1" || got.AcceptanceCriteriaIDs[1] != "AC2" {
+		t.Errorf("AcceptanceCriteriaIDs = %v, want [AC1 AC2]", got.AcceptanceCriteriaIDs)
+	}
+	if want := "bbbb111111111111111111111111111111111111"; got.AcceptanceExpectedHeadSHA != want {
+		t.Errorf("AcceptanceExpectedHeadSHA = %q, want %q", got.AcceptanceExpectedHeadSHA, want)
+	}
+}
+
+// TestFetchPrompt_AcceptanceExpectedHeadSHATagLockstep pins the wire tag by
+// marshaling through the backend's field name: a response whose key is
+// byte-identical to the backend's promptResponse.AcceptanceExpectedHeadSHA
+// tag must land on the runner field, and a drifted key must NOT — the
+// EgressTargetHosts lockstep discipline. A silent tag drift would drop the
+// expectation and degrade the identity gate to unverifiable-warn forever.
+func TestFetchPrompt_AcceptanceExpectedHeadSHATagLockstep(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	// Drifted key: decodes to empty, proving the field is bound by tag, not
+	// by field-name luck.
+	fb.promptBody = `{
+		"stage_id": "stage-abc",
+		"stage_type": "acceptance",
+		"prompt": "p",
+		"prompt_hash": "beef",
+		"acceptance_expected_head": "bbbb111111111111111111111111111111111111"
+	}`
+	c := quickClient(srv)
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{StageID: "stage-abc", PrivateKey: priv})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.AcceptanceExpectedHeadSHA != "" {
+		t.Errorf("drifted key must not populate AcceptanceExpectedHeadSHA, got %q", got.AcceptanceExpectedHeadSHA)
+	}
+}
+
+// TestFetchPrompt_AcceptanceFieldsAbsentByDefault confirms the acceptance
+// fields decode to nil/empty on every response that omits them — the
+// byte-identical default for all existing stage types.
+func TestFetchPrompt_AcceptanceFieldsAbsentByDefault(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	c := quickClient(srv)
+	got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{StageID: "stage-abc", PrivateKey: priv})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.EgressTargetHosts != nil || got.AcceptanceCriteriaIDs != nil {
+		t.Errorf("acceptance fields must default nil, got %v / %v",
+			got.EgressTargetHosts, got.AcceptanceCriteriaIDs)
+	}
+	if got.AcceptanceExpectedHeadSHA != "" {
+		t.Errorf("AcceptanceExpectedHeadSHA must default empty (older backend), got %q",
+			got.AcceptanceExpectedHeadSHA)
+	}
+}
+
+// --- Plan-reachability transport contract (#2056, E50.4) ---
+
+// reachCaptureServer mounts a POST /v0/runs/{run_id}/plan handler that captures
+// the advisory reachability header and returns a plausible 201, so the tests
+// below can assert exactly what ShipPlan put on the wire. It is local to these
+// tests so it does not perturb the shared planFakeBackend.
+func reachCaptureServer(t *testing.T, gotHeader *string) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v0/runs/{run_id}/plan", func(w http.ResponseWriter, r *http.Request) {
+		*gotHeader = r.Header.Get(ReachabilityHeader)
+		raw, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(ShipPlanResult{
+			ID:            "00000000-0000-0000-0000-000000000abc",
+			StageID:       r.URL.Query().Get("stage_id"),
+			ContentHash:   hex.EncodeToString(func() []byte { d := sha256.Sum256(raw); return d[:] }()),
+			SchemaVersion: "standard_v1",
+			Idempotent:    false,
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestShipPlan_ReachabilityWireKeys_ExactTags is the exact-wire-key
+// serialization test the operator required (SLICE 2): it pins the runner→server
+// JSON transport contract against silent tag drift. It marshals a fully
+// populated reachability.Result exactly as ShipPlan serializes it for the header
+// and asserts the presence of EVERY wire key the server's mirroring decode
+// struct depends on. A rename on either side that isn't mirrored breaks this
+// test rather than silently failing the advisory open.
+func TestShipPlan_ReachabilityWireKeys_ExactTags(t *testing.T) {
+	res := &reachability.Result{
+		Available:  true,
+		SkipReason: "",
+		Phases: []reachability.PhaseResult{
+			{Index: 0, Title: "expand", DeclaredCount: 2, DerivedCount: 3},
+		},
+		Violations: []reachability.Violation{
+			{
+				Kind:     reachability.KindConstructionSite,
+				Symbol:   "Widget",
+				DefFile:  "pkg/a/widget.go",
+				DefPhase: 0,
+				UseFile:  "pkg/b/use.go",
+				UsePhase: 1,
+			},
+		},
+	}
+	// reachabilityHeaderValue is exactly what ShipPlan puts on the wire.
+	wire := reachabilityHeaderValue(res)
+	if wire == "" {
+		t.Fatal("reachabilityHeaderValue returned empty for a populated result")
+	}
+
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(wire), &m); err != nil {
+		t.Fatalf("unmarshal wire: %v", err)
+	}
+	for _, k := range []string{"available", "phases", "violations"} {
+		if _, ok := m[k]; !ok {
+			t.Errorf("top-level wire key %q missing", k)
+		}
+	}
+	// skip_reason is omitempty — absent here (Available:true), which is itself
+	// part of the contract.
+	if _, ok := m["skip_reason"]; ok {
+		t.Errorf("skip_reason must be omitted when empty")
+	}
+
+	var phase map[string]json.RawMessage
+	if err := json.Unmarshal(mustFirstElem(t, m["phases"]), &phase); err != nil {
+		t.Fatalf("unmarshal phase: %v", err)
+	}
+	for _, k := range []string{"index", "title", "declared_count", "derived_count"} {
+		if _, ok := phase[k]; !ok {
+			t.Errorf("phase wire key %q missing", k)
+		}
+	}
+
+	var viol map[string]json.RawMessage
+	if err := json.Unmarshal(mustFirstElem(t, m["violations"]), &viol); err != nil {
+		t.Fatalf("unmarshal violation: %v", err)
+	}
+	for _, k := range []string{"kind", "symbol", "def_file", "def_phase", "use_file", "use_phase"} {
+		if _, ok := viol[k]; !ok {
+			t.Errorf("violation wire key %q missing", k)
+		}
+	}
+}
+
+// mustFirstElem returns the first element of a JSON array RawMessage.
+func mustFirstElem(t *testing.T, arr json.RawMessage) json.RawMessage {
+	t.Helper()
+	var elems []json.RawMessage
+	if err := json.Unmarshal(arr, &elems); err != nil {
+		t.Fatalf("unmarshal array: %v", err)
+	}
+	if len(elems) == 0 {
+		t.Fatal("expected at least one array element")
+	}
+	return elems[0]
+}
+
+// TestShipPlan_ReachabilityHeader_SentWhenPresent asserts ShipPlan attaches the
+// serialized reachability result in the ReachabilityHeader header, and that the
+// header round-trips to a value equal to reachabilityHeaderValue.
+func TestShipPlan_ReachabilityHeader_SentWhenPresent(t *testing.T) {
+	var got string
+	srv := reachCaptureServer(t, &got)
+	c := quickPlanClient(srv)
+	priv, _ := makePlanKey(t)
+
+	res := &reachability.Result{
+		Available: true,
+		Phases:    []reachability.PhaseResult{{Index: 0, Title: "p", DeclaredCount: 1, DerivedCount: 1}},
+	}
+	if _, err := c.ShipPlan(context.Background(), ShipPlanArgs{
+		RunID:        "r",
+		StageID:      "s",
+		Plan:         []byte(`{"plan_version":"standard_v1"}`),
+		PrivateKey:   priv,
+		Reachability: res,
+	}); err != nil {
+		t.Fatalf("ShipPlan: %v", err)
+	}
+	if got == "" {
+		t.Fatal("reachability header not sent")
+	}
+	if got != reachabilityHeaderValue(res) {
+		t.Errorf("header value = %q, want %q", got, reachabilityHeaderValue(res))
+	}
+}
+
+// TestShipPlan_ReachabilityHeader_AbsentWhenNil asserts a nil Reachability (the
+// common non-decomposition case) sends NO header — the plan upload is
+// byte-identical to a pre-#2056 runner.
+func TestShipPlan_ReachabilityHeader_AbsentWhenNil(t *testing.T) {
+	var got string
+	srv := reachCaptureServer(t, &got)
+	c := quickPlanClient(srv)
+	priv, _ := makePlanKey(t)
+
+	if _, err := c.ShipPlan(context.Background(), ShipPlanArgs{
+		RunID:      "r",
+		StageID:    "s",
+		Plan:       []byte(`{"plan_version":"standard_v1"}`),
+		PrivateKey: priv,
+	}); err != nil {
+		t.Fatalf("ShipPlan: %v", err)
+	}
+	if got != "" {
+		t.Errorf("expected no reachability header, got %q", got)
+	}
+}
+
+// TestShipPlan_ReachabilityHeader_ReducedWhenOversized asserts the
+// maxReachabilityHeaderBytes handling (#2056 fixup): a VALID sweep whose
+// violation list overflows the header budget is NOT discarded wholesale.
+// Instead a REDUCED payload ships — the full per-phase counts plus the largest
+// violation prefix that fits — so the operator still gets the per-phase counts
+// and named cross-boundary violations for exactly the leaky partitions the
+// advisory exists to flag. The plan upload still succeeds regardless.
+func TestShipPlan_ReachabilityHeader_ReducedWhenOversized(t *testing.T) {
+	var got string
+	srv := reachCaptureServer(t, &got)
+	c := quickPlanClient(srv)
+	priv, _ := makePlanKey(t)
+
+	// Build a result whose JSON exceeds maxReachabilityHeaderBytes via many
+	// violations, but with real per-phase counts that MUST survive the trim.
+	big := &reachability.Result{
+		Available: true,
+		Phases: []reachability.PhaseResult{
+			{Index: 0, Title: "slice 1", DeclaredCount: 3, DerivedCount: 5},
+			{Index: 1, Title: "slice 2", DeclaredCount: 4, DerivedCount: 4},
+		},
+	}
+	for i := 0; i < 2000; i++ {
+		big.Violations = append(big.Violations, reachability.Violation{
+			Kind:    reachability.KindConstructionSite,
+			Symbol:  strings.Repeat("S", 32),
+			DefFile: "some/long/path/to/a/definition/file.go",
+			UseFile: "another/long/path/to/a/use/site/file.go",
+		})
+	}
+
+	wire := reachabilityHeaderValue(big)
+	if wire == "" {
+		t.Fatal("oversized result must ship a reduced header, not be discarded")
+	}
+	if len(wire) > maxReachabilityHeaderBytes {
+		t.Fatalf("reduced header exceeds cap: %d > %d", len(wire), maxReachabilityHeaderBytes)
+	}
+	var decoded reachability.Result
+	if err := json.Unmarshal([]byte(wire), &decoded); err != nil {
+		t.Fatalf("reduced header is not valid JSON: %v", err)
+	}
+	if !decoded.Available {
+		t.Error("reduced header dropped Available")
+	}
+	if len(decoded.Phases) != len(big.Phases) {
+		t.Errorf("reduced header dropped per-phase counts: got %d phases, want %d",
+			len(decoded.Phases), len(big.Phases))
+	}
+	if got, want := decoded.Phases[0].DerivedCount, big.Phases[0].DerivedCount; got != want {
+		t.Errorf("reduced header altered a per-phase count: DerivedCount = %d, want %d", got, want)
+	}
+	if len(decoded.Violations) == 0 {
+		t.Error("reduced header must retain at least one named violation")
+	}
+	if len(decoded.Violations) >= len(big.Violations) {
+		t.Errorf("reduced header did not trim violations: got %d, want < %d",
+			len(decoded.Violations), len(big.Violations))
+	}
+
+	res, err := c.ShipPlan(context.Background(), ShipPlanArgs{
+		RunID:        "r",
+		StageID:      "s",
+		Plan:         []byte(`{"plan_version":"standard_v1"}`),
+		PrivateKey:   priv,
+		Reachability: big,
+	})
+	if err != nil {
+		t.Fatalf("ShipPlan must still succeed with an oversized advisory: %v", err)
+	}
+	if res == nil {
+		t.Fatal("expected a successful plan ship")
+	}
+	if got != wire {
+		t.Errorf("shipped header = %q, want the reduced value %q", got, wire)
+	}
+}

@@ -1,0 +1,2390 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/gitlabclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/jiraclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
+	workmgmtgithub "github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt/github"
+	workmgmtgitlab "github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt/gitlab"
+	workmgmtjira "github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt/jira"
+)
+
+// fakeWorkProvider is a workmgmt.Provider test double: it records the
+// fully-resolved ProviderRequest the handler dispatched (the canonical
+// -> provider seam the cross-boundary test asserts) and returns a
+// canned CreatedItem or a configured error.
+type fakeWorkProvider struct {
+	name     string
+	called   bool
+	captured workmgmt.ProviderRequest
+	fileErr  error
+	// failIfNoInstallation mirrors the real github.Provider fail-closed
+	// (#1092's installation_unavailable guard): File errors when the
+	// resolved Target.Scope is still the zero scope.
+	failIfNoInstallation bool
+	// boardingError, when set, mirrors the github.Provider best-effort
+	// boarding failure (#1107): File returns the created item with a nil
+	// error, Boarded=false, and this string as BoardingError.
+	boardingError string
+}
+
+func (f *fakeWorkProvider) Name() string { return f.name }
+
+func (f *fakeWorkProvider) File(_ context.Context, req workmgmt.ProviderRequest) (*workmgmt.CreatedItem, error) {
+	f.called = true
+	f.captured = req
+	if f.failIfNoInstallation && req.Target.Scope.IsZero() {
+		return nil, errors.New("installation_unavailable: provider needs an installation token")
+	}
+	if f.fileErr != nil {
+		return nil, f.fileErr
+	}
+	created := &workmgmt.CreatedItem{
+		Provider:      f.name,
+		Number:        4242,
+		URL:           "https://github.com/kuhlman-labs/fishhawk/issues/4242",
+		AppliedLabels: req.Item.Classification.Labels,
+		Status:        req.Item.BoardPlacement.Status,
+		BoardColumn:   req.Item.BoardPlacement.BoardColumn,
+	}
+	if f.boardingError != "" {
+		created.BoardingError = f.boardingError
+	} else {
+		created.Boarded = true
+	}
+	return created, nil
+}
+
+// registerFakeProvider registers p under the default conventions'
+// provider id (github_projects) so the handler's workmgmt.Get resolves
+// it. The registry is process-global with no deregister, so each test
+// re-registers a fresh fake; the names never collide with the
+// never-registered "jira" id the unimplemented-provider case uses.
+func registerFakeProvider(t *testing.T, p *fakeWorkProvider) {
+	t.Helper()
+	if p.name == "" {
+		p.name = workmgmt.Default().Provider
+	}
+	workmgmt.Register(p)
+}
+
+// fileWorkItem POSTs body to the handler with an authenticated identity
+// and returns the recorder.
+func fileWorkItem(t *testing.T, s *Server, body workItemRequest, subject string) *httptest.ResponseRecorder {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v0/work-items", bytes.NewReader(raw))
+	req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, Identity{Subject: subject}))
+	rec := httptest.NewRecorder()
+	s.handleFileWorkItem(rec, req)
+	return rec
+}
+
+func decodeWorkItem(t *testing.T, rec *httptest.ResponseRecorder) workItemResponse {
+	t.Helper()
+	var resp workItemResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v (body=%s)", err, rec.Body.String())
+	}
+	return resp
+}
+
+// TestFileWorkItem_RunInFlight_AuditsAndApplies drives the full
+// cross-boundary seam (#618): request -> conventions Apply -> registered
+// fake provider -> work_item_filed audit. It asserts both that the
+// provider received the conventions-resolved item and that an audit
+// entry landed on the in-flight run.
+func TestFileWorkItem_RunInFlight_AuditsAndApplies(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	au := newAuditFake()
+	rr := newPromptRunRepo()
+	runID := uuid.New()
+	inst := int64(99)
+	rr.getRuns[runID] = &run.Run{
+		ID:             runID,
+		Repo:           "kuhlman-labs/fishhawk",
+		State:          run.StateRunning,
+		InstallationID: &inst,
+	}
+	s := New(Config{AuditRepo: au, RunRepo: rr})
+
+	// The caller is the run's own run-bound agent token: the only
+	// identity entitled to drive a work_item_filed audit onto this run.
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "Add the widget endpoint",
+		TitleVars: map[string]string{"epic": "22", "n": "5"},
+		Relations: &workItemRelations{ParentEpic: "#1005"},
+		RunID:     runID.String(),
+	}, "mcp:run:"+runID.String())
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	resp := decodeWorkItem(t, rec)
+	if resp.Title != "[E22.5] Add the widget endpoint" {
+		t.Errorf("title = %q, want rendered from title_format", resp.Title)
+	}
+	if resp.Number != 4242 || resp.URL == "" {
+		t.Errorf("created number/url not echoed: %+v", resp)
+	}
+	if resp.Provider != workmgmt.Default().Provider {
+		t.Errorf("provider = %q, want %q", resp.Provider, workmgmt.Default().Provider)
+	}
+	if !resp.Audited {
+		t.Error("audited = false, want true for an in-flight run")
+	}
+
+	// Provider seam: the conventions-resolved item reached the provider.
+	if !fp.called {
+		t.Fatal("provider was not called")
+	}
+	got := fp.captured
+	if got.Item.Title != "[E22.5] Add the widget endpoint" {
+		t.Errorf("provider Item.Title = %q", got.Item.Title)
+	}
+	if got.Item.Relations.ParentEpic != "#1005" {
+		t.Errorf("provider Item.Relations.ParentEpic = %q", got.Item.Relations.ParentEpic)
+	}
+	if len(got.Item.Classification.Labels) == 0 || got.Item.Classification.Labels[0] != "type:feature" {
+		t.Errorf("provider Item.Labels = %v, want default type:feature", got.Item.Classification.Labels)
+	}
+	if got.Target.Scope != forge.FromGitHubInstallationID(inst) {
+		t.Errorf("provider Target.Scope = %q, want scope for installation %d", got.Target.Scope.Ref(), inst)
+	}
+	if got.Target.Repo.Owner != "kuhlman-labs" || got.Target.Repo.Name != "fishhawk" {
+		t.Errorf("provider Target.Repo = %+v", got.Target.Repo)
+	}
+
+	// Audit seam: one work_item_filed entry on the run.
+	au.mu.Lock()
+	defer au.mu.Unlock()
+	var found bool
+	for _, e := range au.appended {
+		if e.Category != categoryWorkItemFiled {
+			continue
+		}
+		found = true
+		if e.RunID != runID {
+			t.Errorf("audit RunID = %s, want %s", e.RunID, runID)
+		}
+		if e.ActorSubject == nil || *e.ActorSubject != "mcp:run:"+runID.String() {
+			t.Errorf("audit ActorSubject = %v", e.ActorSubject)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(e.Payload, &payload); err != nil {
+			t.Fatalf("audit payload: %v", err)
+		}
+		if payload["type"] != "feature" || payload["provider"] != workmgmt.Default().Provider {
+			t.Errorf("audit payload missing fields: %v", payload)
+		}
+		if payload["created_url"] == "" || payload["created_url"] == nil {
+			t.Errorf("audit payload created_url empty: %v", payload)
+		}
+	}
+	if !found {
+		t.Errorf("no work_item_filed audit entry; appended=%d", len(au.appended))
+	}
+}
+
+// TestFileWorkItem_NoRun_FilesWithoutAudit asserts the run-absent branch:
+// filing succeeds with no run in flight, and no audit entry is written.
+func TestFileWorkItem_NoRun_FilesWithoutAudit(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	au := newAuditFake()
+	s := New(Config{AuditRepo: au})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Tidy the workspace file",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	resp := decodeWorkItem(t, rec)
+	if resp.Audited {
+		t.Error("audited = true, want false with no run in flight")
+	}
+	if !fp.called {
+		t.Error("provider not called")
+	}
+	au.mu.Lock()
+	defer au.mu.Unlock()
+	if len(au.appended) != 0 {
+		t.Errorf("appended %d audit entries, want 0", len(au.appended))
+	}
+}
+
+// TestFileWorkItem_DependsOn_ThreadsToProviderRequest asserts the HTTP
+// relations.depends_on threads through the request -> filing.Relations ->
+// Apply -> the dispatched ProviderRequest (the request->domain half).
+func TestFileWorkItem_DependsOn_ThreadsToProviderRequest(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	s := New(Config{AuditRepo: newAuditFake()})
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "depends on siblings",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+		Relations: &workItemRelations{DependsOn: []string{"#41", "42"}},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	got := fp.captured.Item.Relations.DependsOn
+	if len(got) != 2 || got[0] != "#41" || got[1] != "42" {
+		t.Errorf("provider Item.Relations.DependsOn = %v, want [#41 42]", got)
+	}
+}
+
+// TestFileWorkItem_DependsOn_MalformedRejected asserts a malformed
+// depends_on entry is rejected with 422 work_item_invalid (the file-time
+// format-validation branch in Apply, surfaced through the handler).
+func TestFileWorkItem_DependsOn_MalformedRejected(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	s := New(Config{AuditRepo: newAuditFake()})
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "bad dep",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+		Relations: &workItemRelations{DependsOn: []string{"not-a-ref"}},
+	}, "github:operator")
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "work_item_invalid") {
+		t.Errorf("body should carry work_item_invalid: %s", rec.Body.String())
+	}
+}
+
+// TestFileWorkItem_TerminalRun_NoAudit asserts a run_id pointing at a
+// terminal run does not get a work_item_filed entry (in-flight only),
+// while the filing still succeeds.
+func TestFileWorkItem_TerminalRun_NoAudit(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	au := newAuditFake()
+	rr := newPromptRunRepo()
+	runID := uuid.New()
+	rr.getRuns[runID] = &run.Run{ID: runID, Repo: "kuhlman-labs/fishhawk", State: run.StateSucceeded}
+	s := New(Config{AuditRepo: au, RunRepo: rr})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Tidy after the run",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+		RunID:     runID.String(),
+	}, "mcp:run:"+runID.String())
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if decodeWorkItem(t, rec).Audited {
+		t.Error("audited = true, want false for a terminal run")
+	}
+	au.mu.Lock()
+	defer au.mu.Unlock()
+	if len(au.appended) != 0 {
+		t.Errorf("appended %d audit entries, want 0 for terminal run", len(au.appended))
+	}
+}
+
+// TestFileWorkItem_NumberedType_AllocatesAndDispatches confirms the ADR
+// sequential numbering flows through Apply into the ProviderRequest.
+func TestFileWorkItem_NumberedType_AllocatesAndDispatches(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:            "kuhlman-labs/fishhawk",
+		Type:            "adr",
+		Summary:         "Record the provider boundary",
+		ExistingNumbers: []int{34, 35},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if fp.captured.Number != 36 {
+		t.Errorf("ProviderRequest.Number = %d, want 36", fp.captured.Number)
+	}
+	if fp.captured.Item.Title != "[ADR-036] Record the provider boundary" {
+		t.Errorf("title = %q, want ADR-036 rendered", fp.captured.Item.Title)
+	}
+}
+
+// TestFileWorkItem_NumberedType_EmptyExistingNumbers_Unprocessable is the
+// #1265 cross-layer done-means: an adr filing with existing_numbers omitted
+// returns 422 work_item_invalid (surfacing the numbered-type cause in
+// details) instead of silently filing ADR-001. It exercises the full
+// wire -> workItemRequest -> FilingRequest -> Apply -> allocateNumber ->
+// work_item_invalid mapping; the provider is never dispatched.
+func TestFileWorkItem_NumberedType_EmptyExistingNumbers_Unprocessable(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:    "kuhlman-labs/fishhawk",
+		Type:    "adr",
+		Summary: "Record the provider boundary",
+		// existing_numbers omitted on purpose
+	}, "github:operator")
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_invalid" {
+		t.Errorf("code = %q, want work_item_invalid", env.Error.Code)
+	}
+	if env.Error.Details["existing_numbers_required"] != true {
+		t.Errorf("details.existing_numbers_required = %v, want true", env.Error.Details["existing_numbers_required"])
+	}
+	if fp.called {
+		t.Error("provider dispatched despite a fail-closed numbered allocate")
+	}
+}
+
+// fakeDiscoverProvider is a workmgmt.Provider that ALSO implements the
+// optional workmgmt.NumberDiscoverer capability (#1269), so the handler's
+// type-assert resolves it and runs server-side discovery before Apply. It
+// records whether discovery was called and the request it received.
+type fakeDiscoverProvider struct {
+	fakeWorkProvider
+	discovered     []int
+	discoverErr    error
+	discoverCalled bool
+	discoverReq    workmgmt.DiscoverNumbersRequest
+}
+
+func (f *fakeDiscoverProvider) DiscoverNumbers(_ context.Context, req workmgmt.DiscoverNumbersRequest) ([]int, error) {
+	f.discoverCalled = true
+	f.discoverReq = req
+	if f.discoverErr != nil {
+		return nil, f.discoverErr
+	}
+	return f.discovered, nil
+}
+
+// registerFakeDiscoverProvider registers a discovery-capable fake under the
+// default provider id so the handler's workmgmt.Get + NumberDiscoverer assert
+// resolve it.
+func registerFakeDiscoverProvider(t *testing.T, p *fakeDiscoverProvider) {
+	t.Helper()
+	if p.name == "" {
+		p.name = workmgmt.Default().Provider
+	}
+	workmgmt.Register(p)
+}
+
+// TestFileWorkItem_NumberedTypeDiscoversNextNumber is the cross-boundary seam
+// (handler -> NumberDiscoverer capability -> provider): an adr filing with
+// existing_numbers omitted discovers the in-use numbers server-side and
+// allocates max+1.
+func TestFileWorkItem_NumberedTypeDiscoversNextNumber(t *testing.T) {
+	fp := &fakeDiscoverProvider{discovered: []int{65, 70, 79}}
+	registerFakeDiscoverProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:    "kuhlman-labs/fishhawk",
+		Type:    "adr",
+		Summary: "Record the discovery boundary",
+		// existing_numbers omitted on purpose — discovery fills it.
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !fp.discoverCalled {
+		t.Fatal("discovery capability was not invoked")
+	}
+	if fp.discoverReq.Prefix != "ADR-" || fp.discoverReq.TitleFormat != "[ADR-{number}] {summary}" {
+		t.Errorf("discover request = %+v, want adr prefix/format", fp.discoverReq)
+	}
+	// The handler must thread the item type's default_labels into the discovery
+	// request so the provider can narrow discovery by a label: qualifier (#1522).
+	// The adr type carries default_labels [adr].
+	if len(fp.discoverReq.DefaultLabels) != 1 || fp.discoverReq.DefaultLabels[0] != "adr" {
+		t.Errorf("discover request DefaultLabels = %v, want [adr] (threaded from the type's conventions)", fp.discoverReq.DefaultLabels)
+	}
+	if fp.captured.Number != 80 {
+		t.Errorf("ProviderRequest.Number = %d, want 80 (max(65,70,79)+1)", fp.captured.Number)
+	}
+	if fp.captured.Item.Title != "[ADR-080] Record the discovery boundary" {
+		t.Errorf("title = %q, want ADR-080", fp.captured.Item.Title)
+	}
+}
+
+// TestFileWorkItem_NumberedTypeDiscoversFirstNumber asserts the empty-discovery
+// seed path: no existing numbers -> the handler seeds [0] -> allocate yields 1
+// (ADR-001), NOT a silent wrong number nor a crash.
+func TestFileWorkItem_NumberedTypeDiscoversFirstNumber(t *testing.T) {
+	fp := &fakeDiscoverProvider{discovered: nil}
+	registerFakeDiscoverProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:    "kuhlman-labs/fishhawk",
+		Type:    "adr",
+		Summary: "The very first decision",
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !fp.discoverCalled {
+		t.Fatal("discovery capability was not invoked")
+	}
+	if fp.captured.Number != 1 {
+		t.Errorf("ProviderRequest.Number = %d, want 1 (empty discovery -> seed [0] -> 1)", fp.captured.Number)
+	}
+	if fp.captured.Item.Title != "[ADR-001] The very first decision" {
+		t.Errorf("title = %q, want ADR-001", fp.captured.Item.Title)
+	}
+}
+
+// TestFileWorkItem_CallerExistingNumbersOverridesDiscovery asserts a
+// caller-supplied existing_numbers short-circuits discovery — the discoverer is
+// NOT called and the caller's list wins.
+func TestFileWorkItem_CallerExistingNumbersOverridesDiscovery(t *testing.T) {
+	fp := &fakeDiscoverProvider{discovered: []int{500}} // would yield 501 if discovery ran
+	registerFakeDiscoverProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:            "kuhlman-labs/fishhawk",
+		Type:            "adr",
+		Summary:         "Caller knows best",
+		ExistingNumbers: []int{34, 35},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if fp.discoverCalled {
+		t.Error("discovery ran despite a caller-supplied existing_numbers override")
+	}
+	if fp.captured.Number != 36 {
+		t.Errorf("ProviderRequest.Number = %d, want 36 (caller list 34,35 -> 36)", fp.captured.Number)
+	}
+}
+
+// TestFileWorkItem_DiscoveryErrorFailsClosed asserts a genuine discovery error
+// fails the filing closed with 422 work_item_invalid carrying
+// details.discovery_failed, and NO issue is created (File is never dispatched).
+func TestFileWorkItem_DiscoveryErrorFailsClosed(t *testing.T) {
+	fp := &fakeDiscoverProvider{discoverErr: errors.New("search API exploded")}
+	registerFakeDiscoverProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:    "kuhlman-labs/fishhawk",
+		Type:    "adr",
+		Summary: "Discovery will fail",
+	}, "github:operator")
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_invalid" {
+		t.Errorf("code = %q, want work_item_invalid", env.Error.Code)
+	}
+	if got, _ := env.Error.Details["discovery_failed"].(string); got == "" || !strings.Contains(got, "search API exploded") {
+		t.Errorf("details.discovery_failed = %v, want it to carry the cause", env.Error.Details["discovery_failed"])
+	}
+	if fp.called {
+		t.Error("provider File dispatched despite a fail-closed discovery error")
+	}
+}
+
+// TestFileWorkItem_ProviderWithoutDiscovererFailsClosed asserts a provider that
+// does NOT implement NumberDiscoverer + an omitted existing_numbers falls
+// through to Apply's pre-existing #1265 fail-closed 422 (no silent ADR-001).
+// Discovery never ran, so the 422 is NOT enriched with discovery_failed.
+func TestFileWorkItem_ProviderWithoutDiscovererFailsClosed(t *testing.T) {
+	fp := &fakeWorkProvider{} // File-only, no NumberDiscoverer capability
+	registerFakeProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:    "kuhlman-labs/fishhawk",
+		Type:    "adr",
+		Summary: "No discovery capability",
+	}, "github:operator")
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_invalid" {
+		t.Errorf("code = %q, want work_item_invalid", env.Error.Code)
+	}
+	if env.Error.Details["existing_numbers_required"] != true {
+		t.Errorf("details.existing_numbers_required = %v, want true (the #1265 guard)", env.Error.Details["existing_numbers_required"])
+	}
+	if _, present := env.Error.Details["discovery_failed"]; present {
+		t.Errorf("details must NOT carry discovery_failed (no discovery ran): %v", env.Error.Details)
+	}
+	if fp.called {
+		t.Error("provider File dispatched despite a fail-closed numbered allocate")
+	}
+}
+
+// TestFileWorkItem_UnimplementedProvider_FailsClosed asserts an
+// unregistered/unimplemented provider id returns a typed 501 naming the
+// missing provider rather than panicking. jira is now a real provider, so
+// this uses a genuinely-never-registered placeholder ("gitlab") — the
+// registry is process-global, and the end-to-end jira test below registers
+// the jira provider, so a stale "jira" id here would resolve.
+func TestFileWorkItem_UnimplementedProvider_FailsClosed(t *testing.T) {
+	conv := workmgmt.Default()
+	conv.Provider = "gitlab" // never registered
+	prev := conventionsLoader
+	conventionsLoader = func(string) (workmgmt.Conventions, error) { return conv, nil }
+	t.Cleanup(func() { conventionsLoader = prev })
+
+	s := New(Config{})
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Try an unimplemented provider",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("status = %d, want 501 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if env.Error.Code != "provider_unimplemented" {
+		t.Errorf("code = %q, want provider_unimplemented", env.Error.Code)
+	}
+	if env.Error.Details["provider"] != "gitlab" {
+		t.Errorf("details.provider = %v, want gitlab", env.Error.Details["provider"])
+	}
+}
+
+// TestFileWorkItem_Jira_EndToEnd is the #1094 cross-boundary seam: the
+// Target.Jira field spans config-parse -> filing endpoint -> provider ->
+// REST client. It injects a provider: jira conventions (with a jira block)
+// through conventionsLoader and registers the REAL jira provider backed by
+// a *jiraclient.Client pointed at a stubbed HTTP transport, then POSTs a
+// file-issue request and asserts (a) the created Jira issue key/URL is
+// returned and (b) the conventions-resolved title/body/labels reached the
+// transport — the seam a per-layer unit (Target.Jira left unpopulated)
+// would miss (cf. #618).
+func TestFileWorkItem_Jira_EndToEnd(t *testing.T) {
+	var createBody, linkBody map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /rest/api/3/issue", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&createBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":"10042","key":"FISH-42"}`)
+	})
+	// The post-create LinkParent PUT — capture its body so the test can
+	// assert the provider->client seam emits the right wire shape per field.
+	mux.HandleFunc("PUT /rest/api/3/issue/{key}", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&linkBody)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /rest/api/3/issue/{key}/transitions", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"transitions":[{"id":"11","name":"To Backlog","to":{"name":"Backlog"}}]}`)
+	})
+	mux.HandleFunc("POST /rest/api/3/issue/{key}/transitions", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	workmgmt.Register(workmgmtjira.New(jiraclient.New(srv.URL, "e@x.com", "tok")))
+
+	conv := workmgmt.Default()
+	conv.Provider = workmgmtjira.ProviderName
+	conv.Jira = &workmgmt.JiraConnection{ProjectKey: "FISH"}
+	prev := conventionsLoader
+	conventionsLoader = func(string) (workmgmt.Conventions, error) { return conv, nil }
+	t.Cleanup(func() { conventionsLoader = prev })
+
+	// file runs one filing flow with the conventions' current jira block and
+	// returns the decoded response; createBody/linkBody hold the captured
+	// transport bodies for that flow.
+	file := func(t *testing.T) workItemResponse {
+		t.Helper()
+		createBody, linkBody = nil, nil
+		s := New(Config{})
+		rec := fileWorkItem(t, s, workItemRequest{
+			Repo:      "kuhlman-labs/fishhawk",
+			Type:      "feature",
+			Summary:   "Add the widget endpoint",
+			TitleVars: map[string]string{"epic": "22", "n": "5"},
+			Relations: &workItemRelations{ParentEpic: "FISH-100"},
+		}, "github:operator")
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+		}
+		return decodeWorkItem(t, rec)
+	}
+
+	// Default (team-managed) flow: parent_field unset.
+	resp := file(t)
+	if resp.Provider != workmgmtjira.ProviderName {
+		t.Errorf("provider = %q, want %q", resp.Provider, workmgmtjira.ProviderName)
+	}
+	if !resp.EpicLinked {
+		t.Errorf("epic_linked = false, want true (parent FISH-100 linked post-create): %+v", resp)
+	}
+	// The created Jira issue key/URL is returned: Number is the key's numeric
+	// suffix, URL the browse URL carrying the full key.
+	if resp.Number != 42 {
+		t.Errorf("number = %d, want 42 (suffix of FISH-42)", resp.Number)
+	}
+	if resp.URL != srv.URL+"/browse/FISH-42" {
+		t.Errorf("url = %q, want the FISH-42 browse URL", resp.URL)
+	}
+	if !resp.Boarded {
+		t.Errorf("boarded = false, want true (the Backlog transition succeeded): %+v", resp)
+	}
+
+	// Transport seam: the conventions-resolved title/body/labels reached the
+	// Jira create call — and the parent is NOT linked at create time.
+	if createBody == nil {
+		t.Fatal("create transport was not hit")
+	}
+	fields, _ := createBody["fields"].(map[string]any)
+	if fields == nil {
+		t.Fatalf("create body missing fields: %v", createBody)
+	}
+	if got, _ := fields["summary"].(string); got != "[E22.5] Add the widget endpoint" {
+		t.Errorf("transport summary = %q, want the rendered title", got)
+	}
+	if proj, _ := fields["project"].(map[string]any); proj["key"] != "FISH" {
+		t.Errorf("transport project.key = %v, want FISH", proj["key"])
+	}
+	if it, _ := fields["issuetype"].(map[string]any); it["name"] != "Feature" {
+		t.Errorf("transport issuetype.name = %v, want Feature", it["name"])
+	}
+	labels, _ := fields["labels"].([]any)
+	if len(labels) == 0 || labels[0] != "type:feature" {
+		t.Errorf("transport labels = %v, want the resolved default type:feature", labels)
+	}
+	if _, present := fields["parent"]; present {
+		t.Errorf("create body carried parent; linking is now a post-create PUT: %v", fields)
+	}
+	if _, ok := fields["description"]; !ok {
+		t.Errorf("transport body (description) not sent: %v", fields)
+	}
+
+	// Post-create link seam (team-managed): the PUT body emits the object
+	// shape {"parent":{"key":"FISH-100"}}.
+	if linkBody == nil {
+		t.Fatal("link (PUT) transport was not hit for the default parent_field")
+	}
+	linkFields, _ := linkBody["fields"].(map[string]any)
+	if parent, _ := linkFields["parent"].(map[string]any); parent["key"] != "FISH-100" {
+		t.Errorf("link body parent.key = %v, want FISH-100 (team-managed object shape)", parent["key"])
+	}
+
+	// Classic flow: a configured epic-link custom field emits the bare-string
+	// shape {"customfield_10014":"FISH-100"} at the same PUT seam.
+	conv.Jira = &workmgmt.JiraConnection{ProjectKey: "FISH", ParentField: "customfield_10014"}
+	resp = file(t)
+	if !resp.EpicLinked {
+		t.Errorf("epic_linked = false, want true (classic custom field linked): %+v", resp)
+	}
+	if linkBody == nil {
+		t.Fatal("link (PUT) transport was not hit for the classic parent_field")
+	}
+	linkFields, _ = linkBody["fields"].(map[string]any)
+	if got, _ := linkFields["customfield_10014"].(string); got != "FISH-100" {
+		t.Errorf("link body customfield_10014 = %v, want bare string FISH-100 (classic shape)", linkFields["customfield_10014"])
+	}
+	if _, present := linkFields["parent"]; present {
+		t.Errorf("classic link body carried a parent object: %v", linkFields)
+	}
+}
+
+// TestSetConventionsLoader covers the deployment-level override seam
+// (ADR-058 #1856): SetConventionsLoader replaces the process-wide resolver so
+// serve.go can serve a FISHHAWKD_WORKMGMT_CONVENTIONS file for every repo. It
+// asserts the installed loader is the one the handler resolves through.
+func TestSetConventionsLoader(t *testing.T) {
+	prev := conventionsLoader
+	t.Cleanup(func() { conventionsLoader = prev })
+
+	want := workmgmt.Default()
+	want.Provider = workmgmtgitlab.ProviderName
+	want.GitLab = &workmgmt.GitLabConnection{Project: "group/app"}
+	SetConventionsLoader(func(string) (workmgmt.Conventions, error) { return want, nil })
+
+	got, err := conventionsLoader("any/repo")
+	if err != nil {
+		t.Fatalf("conventionsLoader err = %v, want nil", err)
+	}
+	if got.Provider != workmgmtgitlab.ProviderName {
+		t.Errorf("Provider = %q, want %q (the installed loader was not used)", got.Provider, workmgmtgitlab.ProviderName)
+	}
+	if got.GitLab == nil || got.GitLab.Project != "group/app" {
+		t.Errorf("GitLab = %+v, want the installed override's block", got.GitLab)
+	}
+}
+
+// TestFileWorkItem_GitLab_ForgeOptional pins the forge-optional gate
+// (ADR-058 #1856): a provider: gitlab filing must NOT enter the GitHub
+// installation-resolution branch, even when a GitHub client IS configured, so
+// it never 502s on GitHub egress. The GitHub client's installation endpoint
+// fails the test if hit; the fake gitlab provider must still be dispatched
+// with Target.GitLab populated and Target.Scope left zero (gitlab carries its
+// own server-side credentials).
+func TestFileWorkItem_GitLab_ForgeOptional(t *testing.T) {
+	fp := &fakeWorkProvider{name: workmgmtgitlab.ProviderName}
+	workmgmt.Register(fp)
+
+	// A GitHub client whose installation endpoint must NOT be hit for a gitlab
+	// filing: the provider gate skips GitHub resolution entirely.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/", func(w http.ResponseWriter, _ *http.Request) {
+		t.Errorf("GetRepoInstallation called for a gitlab filing; want the GitHub branch skipped")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":1}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	gh := &githubclient.Client{
+		BaseURL: srv.URL,
+		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:    &http.Client{Timeout: 5 * time.Second},
+		AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+	}
+	s := New(Config{GitHub: gh})
+
+	conv := workmgmt.Default()
+	conv.Provider = workmgmtgitlab.ProviderName
+	conv.GitLab = &workmgmt.GitLabConnection{Project: "group/subgroup/app"}
+	prev := conventionsLoader
+	conventionsLoader = func(string) (workmgmt.Conventions, error) { return conv, nil }
+	t.Cleanup(func() { conventionsLoader = prev })
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "GitLab filing skips GitHub egress",
+		TitleVars: map[string]string{"epic": "22", "n": "5"},
+		Relations: &workItemRelations{ParentEpic: "#100"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !fp.called {
+		t.Fatal("gitlab provider was not dispatched")
+	}
+	if !fp.captured.Target.Scope.IsZero() {
+		t.Errorf("Target.Scope = %q, want zero (no GitHub installation resolved for a gitlab filing)", fp.captured.Target.Scope.Ref())
+	}
+	if fp.captured.Target.GitLab == nil || fp.captured.Target.GitLab.Project != "group/subgroup/app" {
+		t.Errorf("Target.GitLab = %+v, want the conventions' gitlab block populated", fp.captured.Target.GitLab)
+	}
+}
+
+// TestFileWorkItem_GitLab_EndToEnd is the ADR-058 #1856 cross-boundary seam:
+// the Target.GitLab field spans conventions-parse -> filing endpoint ->
+// provider -> REST client. It injects a provider: gitlab conventions through
+// conventionsLoader and registers the REAL gitlab provider backed by a
+// *gitlabclient.Client pointed at an httptest fake GitLab API, then POSTs a
+// file-issue request and asserts (a) the created issue number/URL/labels are
+// returned and boarded, and (b) the conventions-resolved project/labels
+// reached the transport — the seam a per-layer unit (Target.GitLab left
+// unpopulated) would miss (cf. #618). No GitHub client is configured, proving
+// a gitlab filing needs no GitHub egress.
+func TestFileWorkItem_GitLab_EndToEnd(t *testing.T) {
+	var createLabels string
+	var projectLookupPath string
+	var linkHit bool
+	// A single catch-all handler routing on the ESCAPED path: the namespaced
+	// project path carries %2F, which a ServeMux `{path}` wildcard would
+	// mis-split (net/http decodes r.URL.Path). Match on EscapedPath() so the
+	// on-the-wire percent-encoding is observable, mirroring the gitlabclient
+	// stub-Doer tests.
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		esc := r.URL.EscapedPath()
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(esc, "/api/v4/projects/") &&
+			!strings.Contains(esc, "/issues"):
+			// GET /api/v4/projects/:url-encoded-path -> {id, web_url}.
+			projectLookupPath = strings.TrimPrefix(esc, "/api/v4/projects/")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":55,"web_url":"https://gitlab.example/group/subgroup/app"}`)
+		case r.Method == http.MethodPost && esc == "/api/v4/projects/55/issues":
+			// Issue create -> {iid, web_url}.
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createLabels, _ = body["labels"].(string)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"iid":42,"web_url":"https://gitlab.example/group/subgroup/app/-/issues/42"}`)
+		case r.Method == http.MethodPost && esc == "/api/v4/projects/55/issues/42/links":
+			// Best-effort parent link.
+			linkHit = true
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, esc)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(handler))
+	t.Cleanup(srv.Close)
+
+	workmgmt.Register(workmgmtgitlab.New(gitlabclient.New(srv.URL, "glpat-tok")))
+
+	conv := workmgmt.Default()
+	conv.Provider = workmgmtgitlab.ProviderName
+	conv.GitLab = &workmgmt.GitLabConnection{Project: "group/subgroup/app"}
+	prev := conventionsLoader
+	conventionsLoader = func(string) (workmgmt.Conventions, error) { return conv, nil }
+	t.Cleanup(func() { conventionsLoader = prev })
+
+	// No GitHub client configured: a gitlab filing must not need one.
+	s := New(Config{})
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "Add the widget endpoint",
+		TitleVars: map[string]string{"epic": "22", "n": "5"},
+		Relations: &workItemRelations{ParentEpic: "#100"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	resp := decodeWorkItem(t, rec)
+
+	// (a) The created GitLab issue iid/URL are returned.
+	if resp.Provider != workmgmtgitlab.ProviderName {
+		t.Errorf("provider = %q, want %q", resp.Provider, workmgmtgitlab.ProviderName)
+	}
+	if resp.Number != 42 {
+		t.Errorf("number = %d, want 42 (the created issue iid)", resp.Number)
+	}
+	if resp.URL != "https://gitlab.example/group/subgroup/app/-/issues/42" {
+		t.Errorf("url = %q, want the created issue web_url", resp.URL)
+	}
+	// Board placement rode the create as the status label -> Boarded true.
+	if !resp.Boarded {
+		t.Errorf("boarded = false, want true (the Backlog status label rode the create): %+v", resp)
+	}
+	if !resp.EpicLinked {
+		t.Errorf("epic_linked = false, want true (#100 linked post-create): %+v", resp)
+	}
+
+	// (b) Transport seam: the conventions-resolved project path was
+	// URL-encoded into the lookup and the resolved labels (including the
+	// Backlog board-status label) reached the create call.
+	if projectLookupPath != "group%2Fsubgroup%2Fapp" {
+		t.Errorf("project lookup path = %q, want the URL-encoded namespaced path", projectLookupPath)
+	}
+	if !strings.Contains(createLabels, "type:feature") {
+		t.Errorf("create labels = %q, want the resolved default type:feature", createLabels)
+	}
+	if !strings.Contains(createLabels, "Backlog") {
+		t.Errorf("create labels = %q, want the Backlog board-status label (label-driven board placement)", createLabels)
+	}
+	if !linkHit {
+		t.Error("parent link transport was not hit for #100")
+	}
+}
+
+// TestFileWorkItem_ApplyError_Unprocessable asserts a conventions
+// violation (an unknown work-item type) returns 422 work_item_invalid.
+func TestFileWorkItem_ApplyError_Unprocessable(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:    "kuhlman-labs/fishhawk",
+		Type:    "not-a-type",
+		Summary: "Bad type",
+	}, "github:operator")
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if fp.called {
+		t.Error("provider should not be called on an apply error")
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_invalid" {
+		t.Errorf("code = %q, want work_item_invalid", env.Error.Code)
+	}
+}
+
+// TestFileWorkItem_ProviderFileError_BadGateway asserts a genuinely fatal
+// provider-side failure (CreateIssue / installation resolution — no durable
+// issue exists) surfaces as 502 work_item_filing_failed with the provider
+// cause in details.error.
+func TestFileWorkItem_ProviderFileError_BadGateway(t *testing.T) {
+	fp := &fakeWorkProvider{fileErr: errors.New("github said no")}
+	registerFakeProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Will fail at the provider",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_filing_failed" {
+		t.Errorf("code = %q, want work_item_filing_failed", env.Error.Code)
+	}
+	// The provider cause is surfaced in details.error (the apiError.Details
+	// precedent the MCP tool reads to render it).
+	if got, _ := env.Error.Details["error"].(string); !strings.Contains(got, "github said no") {
+		t.Errorf("details.error should carry the provider cause, got %v", env.Error.Details["error"])
+	}
+}
+
+// TestFileWorkItem_BoardingBestEffort_Created is the #1107 cross-boundary
+// test: a best-effort board-placement failure must NOT 502 and orphan the
+// created issue. The provider returns a CreatedItem with Boarded=false and
+// a BoardingError set (the issue exists); the handler must return 201 with
+// boarded:false and the cause echoed in boarding_error, exercising the
+// provider-return -> handler -> wire-response seam (cf. #618).
+func TestFileWorkItem_BoardingBestEffort_Created(t *testing.T) {
+	fp := &fakeWorkProvider{boardingError: "workmgmt/github: status \"Backlog\" is not a Status option on the project"}
+	registerFakeProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Board placement will fail but the issue lands",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 not 502 (body=%s)", rec.Code, rec.Body.String())
+	}
+	resp := decodeWorkItem(t, rec)
+	if resp.Number != 4242 || resp.URL == "" {
+		t.Errorf("created issue not echoed: %+v", resp)
+	}
+	if resp.Boarded {
+		t.Errorf("boarded = true, want false on a board-placement failure")
+	}
+	if !strings.Contains(resp.BoardingError, "is not a Status option") {
+		t.Errorf("boarding_error should carry the cause, got %q", resp.BoardingError)
+	}
+
+	// The wire JSON the MCP FiledWorkItem mirror decodes must carry boarded
+	// as a present field (always set; required). Decode the raw body into a
+	// shape with the same json tag to prove the seam.
+	var mirror struct {
+		Boarded       bool   `json:"boarded"`
+		BoardingError string `json:"boarding_error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &mirror); err != nil {
+		t.Fatalf("decode mirror: %v", err)
+	}
+	if mirror.Boarded {
+		t.Errorf("mirror boarded = true, want false")
+	}
+	if mirror.BoardingError == "" {
+		t.Errorf("mirror boarding_error empty, want the cause")
+	}
+}
+
+// TestFileWorkItem_BadRequests covers the validation guards.
+func TestFileWorkItem_BadRequests(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+	s := New(Config{})
+
+	cases := []struct {
+		name string
+		body workItemRequest
+	}{
+		{"missing repo", workItemRequest{Type: "chore", Summary: "x"}},
+		{"bad repo", workItemRequest{Repo: "no-slash", Type: "chore", Summary: "x"}},
+		{"missing type", workItemRequest{Repo: "o/r", Summary: "x"}},
+		{"missing summary", workItemRequest{Repo: "o/r", Type: "chore"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := fileWorkItem(t, s, tc.body, "github:operator")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestFileWorkItem_RunRepoMismatch_Forbidden asserts the #1005 fix-up
+// run-to-repo consistency gate: even a caller holding the run's own
+// run-bound token cannot file against — or borrow the installation of —
+// a different repository than that run's, so a run_id whose run belongs
+// to a different repo than the filing target is rejected 403 before any
+// provider dispatch or audit write.
+func TestFileWorkItem_RunRepoMismatch_Forbidden(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	au := newAuditFake()
+	rr := newPromptRunRepo()
+	runID := uuid.New()
+	inst := int64(99)
+	rr.getRuns[runID] = &run.Run{
+		ID:             runID,
+		Repo:           "someone-else/private-repo",
+		State:          run.StateRunning,
+		InstallationID: &inst,
+	}
+	s := New(Config{AuditRepo: au, RunRepo: rr})
+
+	// Entitled caller (run-bound token for runID) but a cross-repo
+	// filing target: the entitlement gate passes, the repo gate trips.
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Borrow another run's installation",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+		RunID:     runID.String(),
+	}, "mcp:run:"+runID.String())
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "run_repo_mismatch" {
+		t.Errorf("code = %q, want run_repo_mismatch", env.Error.Code)
+	}
+	if fp.called {
+		t.Error("provider dispatched despite repo mismatch")
+	}
+	au.mu.Lock()
+	defer au.mu.Unlock()
+	if len(au.appended) != 0 {
+		t.Errorf("appended %d audit entries on a mismatched run, want 0", len(au.appended))
+	}
+}
+
+// TestFileWorkItem_UnauthorizedRun_Forbidden asserts the #1005 fix-up
+// caller-to-run entitlement gate for the same-repo case: a caller that
+// supplies an in-flight run's UUID in the SAME repo but is NOT that run's
+// own run-bound agent token is rejected 403 run_not_entitled before any
+// provider dispatch or audit write. This closes the cross-run audit-write
+// surface — an authenticated caller cannot inject a work_item_filed entry
+// onto a run's hash chain under their own actor_subject just by knowing
+// the run UUID. Both an un-bound caller and a caller bound to a different
+// run are covered.
+func TestFileWorkItem_UnauthorizedRun_Forbidden(t *testing.T) {
+	runID := uuid.New()
+	newServer := func() (*Server, *fakeWorkProvider, *auditFake) {
+		fp := &fakeWorkProvider{}
+		registerFakeProvider(t, fp)
+		au := newAuditFake()
+		rr := newPromptRunRepo()
+		inst := int64(99)
+		rr.getRuns[runID] = &run.Run{
+			ID:             runID,
+			Repo:           "kuhlman-labs/fishhawk", // SAME repo as the filing target
+			State:          run.StateRunning,
+			InstallationID: &inst,
+		}
+		return New(Config{AuditRepo: au, RunRepo: rr}), fp, au
+	}
+
+	cases := []struct {
+		name    string
+		subject string
+	}{
+		{"not run-bound", "github:operator"},
+		{"bound to a different run", "mcp:run:" + uuid.New().String()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, fp, au := newServer()
+			rec := fileWorkItem(t, s, workItemRequest{
+				Repo:      "kuhlman-labs/fishhawk",
+				Type:      "chore",
+				Summary:   "Inject an entry onto someone else's run",
+				TitleVars: map[string]string{"epic": "22", "n": "7"},
+				RunID:     runID.String(),
+			}, tc.subject)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+			}
+			var env errorEnvelope
+			_ = json.Unmarshal(rec.Body.Bytes(), &env)
+			if env.Error.Code != "run_not_entitled" {
+				t.Errorf("code = %q, want run_not_entitled", env.Error.Code)
+			}
+			if fp.called {
+				t.Error("provider dispatched for an unentitled run_id")
+			}
+			au.mu.Lock()
+			defer au.mu.Unlock()
+			if len(au.appended) != 0 {
+				t.Errorf("appended %d audit entries for an unentitled run, want 0", len(au.appended))
+			}
+		})
+	}
+}
+
+// TestFileWorkItem_RunResolutionGuards covers the run-resolution and
+// size-cap error branches that accepting both repo and run_id introduced.
+func TestFileWorkItem_RunResolutionGuards(t *testing.T) {
+	t.Run("invalid run_id UUID", func(t *testing.T) {
+		fp := &fakeWorkProvider{}
+		registerFakeProvider(t, fp)
+		s := New(Config{RunRepo: newPromptRunRepo()})
+		rec := fileWorkItem(t, s, workItemRequest{
+			Repo: "kuhlman-labs/fishhawk", Type: "chore", Summary: "x", RunID: "not-a-uuid",
+			TitleVars: map[string]string{"epic": "22", "n": "7"},
+		}, "github:operator")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var env errorEnvelope
+		_ = json.Unmarshal(rec.Body.Bytes(), &env)
+		if env.Error.Code != "validation_failed" {
+			t.Errorf("code = %q, want validation_failed", env.Error.Code)
+		}
+		if fp.called {
+			t.Error("provider dispatched on invalid run_id")
+		}
+	})
+
+	t.Run("run not found", func(t *testing.T) {
+		fp := &fakeWorkProvider{}
+		registerFakeProvider(t, fp)
+		s := New(Config{RunRepo: newPromptRunRepo()}) // empty repo -> ErrNotFound
+		// Run-bound caller for this run_id so the entitlement gate passes
+		// and the not-found lookup branch is exercised.
+		rid := uuid.New()
+		rec := fileWorkItem(t, s, workItemRequest{
+			Repo: "kuhlman-labs/fishhawk", Type: "chore", Summary: "x", RunID: rid.String(),
+			TitleVars: map[string]string{"epic": "22", "n": "7"},
+		}, "mcp:run:"+rid.String())
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var env errorEnvelope
+		_ = json.Unmarshal(rec.Body.Bytes(), &env)
+		if env.Error.Code != "run_not_found" {
+			t.Errorf("code = %q, want run_not_found", env.Error.Code)
+		}
+	})
+
+	t.Run("run lookup unconfigured", func(t *testing.T) {
+		fp := &fakeWorkProvider{}
+		registerFakeProvider(t, fp)
+		s := New(Config{}) // no RunRepo
+		// Run-bound caller for this run_id so the entitlement gate passes
+		// and the unconfigured-RunRepo branch is exercised.
+		rid := uuid.New()
+		rec := fileWorkItem(t, s, workItemRequest{
+			Repo: "kuhlman-labs/fishhawk", Type: "chore", Summary: "x", RunID: rid.String(),
+			TitleVars: map[string]string{"epic": "22", "n": "7"},
+		}, "mcp:run:"+rid.String())
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var env errorEnvelope
+		_ = json.Unmarshal(rec.Body.Bytes(), &env)
+		if env.Error.Code != "run_lookup_unconfigured" {
+			t.Errorf("code = %q, want run_lookup_unconfigured", env.Error.Code)
+		}
+	})
+
+	t.Run("body too large", func(t *testing.T) {
+		s := New(Config{})
+		// Build a raw body that exceeds the cap without routing through the
+		// typed marshal helper, so the size guard (not field validation) trips.
+		oversize := bytes.Repeat([]byte("a"), maxWorkItemRequestBytes+1)
+		raw, _ := json.Marshal(workItemRequest{
+			Repo: "kuhlman-labs/fishhawk", Type: "chore", Summary: "x", Body: string(oversize),
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v0/work-items", bytes.NewReader(raw))
+		req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, Identity{Subject: "github:operator"}))
+		rec := httptest.NewRecorder()
+		s.handleFileWorkItem(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var env errorEnvelope
+		_ = json.Unmarshal(rec.Body.Bytes(), &env)
+		if env.Error.Code != "body_too_large" {
+			t.Errorf("code = %q, want body_too_large", env.Error.Code)
+		}
+	})
+}
+
+// newInstallationGitHubClient builds a *githubclient.Client whose
+// GET /repos/{owner}/{repo}/installation endpoint answers with the given
+// installation id, or 404 (App-not-installed -> githubclient.ErrNotInstalled)
+// when notInstalled is true. Mirrors the lineage_test.go stub pattern.
+func newInstallationGitHubClient(t *testing.T, installID int64, notInstalled bool) *githubclient.Client {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/", func(w http.ResponseWriter, _ *http.Request) {
+		if notInstalled {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":%d}`, installID)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return &githubclient.Client{
+		BaseURL: srv.URL,
+		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:    &http.Client{Timeout: 5 * time.Second},
+		AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+	}
+}
+
+// TestFileWorkItem_NoRun_ResolvesInstallation is the cross-boundary test
+// for #1095: a run-absent operator filing must resolve the App's
+// installation for the target repo so the provider receives a non-zero
+// Target.Scope. It drives a real POST through handleFileWorkItem
+// with a stub installation endpoint and asserts the fakeWorkProvider
+// captured the resolved id — the handler -> GitHub-resolver -> provider
+// seam a per-layer unit would miss.
+func TestFileWorkItem_NoRun_ResolvesInstallation(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	const wantInst = int64(7788)
+	gh := newInstallationGitHubClient(t, wantInst, false)
+	s := New(Config{GitHub: gh})
+
+	// Non-run-bound operator caller, no run and no run_id: the run-absent
+	// ADR-040 follow-up filing path.
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Operator follow-up filing",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !fp.called {
+		t.Fatal("provider was not called")
+	}
+	if fp.captured.Target.Scope != forge.FromGitHubInstallationID(wantInst) {
+		t.Errorf("provider Target.Scope = %q, want scope for installation %d (resolved from the stub installation endpoint)",
+			fp.captured.Target.Scope.Ref(), wantInst)
+	}
+}
+
+// TestFileWorkItem_NoRun_NoInstallation_FailsClosed pins the preserved
+// fail-closed for the genuinely-unresolvable case: the App is not
+// installed on the repo (404 -> githubclient.ErrNotInstalled), so the
+// handler leaves InstallationID 0 and proceeds, and the provider fails
+// closed -> 502 work_item_filing_failed at the handler boundary.
+func TestFileWorkItem_NoRun_NoInstallation_FailsClosed(t *testing.T) {
+	fp := &fakeWorkProvider{failIfNoInstallation: true}
+	registerFakeProvider(t, fp)
+
+	gh := newInstallationGitHubClient(t, 0, true) // 404 -> ErrNotInstalled
+	s := New(Config{GitHub: gh})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "No installation on this repo",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_filing_failed" {
+		t.Errorf("code = %q, want work_item_filing_failed", env.Error.Code)
+	}
+	if !fp.captured.Target.Scope.IsZero() {
+		t.Errorf("Target.Scope = %q, want zero scope (left unresolved on ErrNotInstalled)", fp.captured.Target.Scope.Ref())
+	}
+}
+
+// TestFileWorkItem_NoRun_ResolutionError_BadGateway pins the distinct
+// handler-side resolution-error branch: a transient/non-ErrNotInstalled
+// GetRepoInstallation failure (the installation endpoint returns a 5xx,
+// which classifyStatus maps to a non-ErrNotInstalled error) is surfaced
+// as 502 work_item_filing_failed by the handler ITSELF, before provider
+// dispatch — not masked as the provider's "no installation" message.
+// This is a different code path than TestFileWorkItem_NoRun_NoInstallation_FailsClosed,
+// which reaches 502 through the ErrNotInstalled-leaves-0 path and the
+// provider's own fail-closed. Assert the provider was NOT dispatched.
+func TestFileWorkItem_NoRun_ResolutionError_BadGateway(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	// Installation endpoint returns 500 -> non-ErrNotInstalled error.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"message":"server error"}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	gh := &githubclient.Client{
+		BaseURL: srv.URL,
+		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:    &http.Client{Timeout: 5 * time.Second},
+		AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+	}
+	s := New(Config{GitHub: gh})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Installation lookup is transiently unavailable",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_filing_failed" {
+		t.Errorf("code = %q, want work_item_filing_failed", env.Error.Code)
+	}
+	if fp.called {
+		t.Error("provider dispatched despite a resolution error (want handler-side 502 before dispatch)")
+	}
+}
+
+// TestFileWorkItem_RunBound_RunAbsent_Forbidden pins the binding authz
+// condition for #1095: a run-bound agent token (mcp:run:<uuid> subject)
+// that files run-absent (no run_id) MUST be rejected 403 before any
+// GetRepoInstallation call or provider dispatch. The run-absent
+// installation-resolution path is operator-only; a run-bound token must
+// file run-scoped (supply its own repo-consistency-checked run_id) so it
+// cannot resolve an installation for an arbitrary App-installed repo (the
+// confused-deputy egress #1005 closed, via the run-absent door).
+func TestFileWorkItem_RunBound_RunAbsent_Forbidden(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	// A GitHub client whose installation endpoint must NOT be hit: the
+	// authz gate rejects before any resolution.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/", func(w http.ResponseWriter, _ *http.Request) {
+		t.Errorf("GetRepoInstallation called; want rejected before installation resolution")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":1}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	gh := &githubclient.Client{
+		BaseURL: srv.URL,
+		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:    &http.Client{Timeout: 5 * time.Second},
+		AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+	}
+	s := New(Config{GitHub: gh})
+
+	// Run-bound agent token but NO run_id supplied: it must not be able to
+	// use the run-absent door.
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Sneak through the run-absent door",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+	}, "mcp:run:"+uuid.New().String())
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "run_scoped_filing_required" {
+		t.Errorf("code = %q, want run_scoped_filing_required", env.Error.Code)
+	}
+	if fp.called {
+		t.Error("provider dispatched for a run-bound run-absent filing")
+	}
+}
+
+// TestFileWorkItem_RunBound_RunAbsent_GitLab_Forbidden pins the run-bound
+// rejection as PROVIDER-INDEPENDENT (ADR-058 #1856 fix-up): a run-bound agent
+// token filing run-absent against a resolved provider: gitlab MUST be rejected
+// 403 run_scoped_filing_required, exactly as it is for github_projects. The
+// forge-optional gate resolves GitHub-specific installation only for
+// github_projects, but the authz invariant — a run-scoped token may not widen
+// its authority to make unscoped filings via the run-absent door — holds for
+// every provider (gitlab/jira file with deployment-wide server-side
+// credentials, so the same widening applies). No GitHub client is configured,
+// proving the rejection does not depend on GitHub egress being wired.
+func TestFileWorkItem_RunBound_RunAbsent_GitLab_Forbidden(t *testing.T) {
+	fp := &fakeWorkProvider{name: workmgmtgitlab.ProviderName}
+	workmgmt.Register(fp)
+
+	conv := workmgmt.Default()
+	conv.Provider = workmgmtgitlab.ProviderName
+	conv.GitLab = &workmgmt.GitLabConnection{Project: "group/app"}
+	prev := conventionsLoader
+	conventionsLoader = func(string) (workmgmt.Conventions, error) { return conv, nil }
+	t.Cleanup(func() { conventionsLoader = prev })
+
+	s := New(Config{})
+
+	// Run-bound agent token, NO run_id supplied: the run-absent door is
+	// operator-only regardless of the resolved provider.
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Sneak an unscoped gitlab filing through the run-absent door",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+	}, "mcp:run:"+uuid.New().String())
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "run_scoped_filing_required" {
+		t.Errorf("code = %q, want run_scoped_filing_required", env.Error.Code)
+	}
+	if fp.called {
+		t.Error("gitlab provider dispatched for a run-bound run-absent filing")
+	}
+}
+
+// newEpicGitHubClient builds a *githubclient.Client whose installation
+// endpoint answers with installID and whose single-issue endpoint answers
+// with epicTitle — the harness for the #1184 epic auto-derivation seam
+// (handler -> GetRepoInstallation -> GetIssue -> title render).
+func newEpicGitHubClient(t *testing.T, installID int64, epicTitle string) *githubclient.Client {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/{owner}/{name}/installation", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":%d}`, installID)
+	})
+	mux.HandleFunc("GET /repos/{owner}/{name}/issues/{number}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body, _ := json.Marshal(map[string]any{"number": 389, "title": epicTitle, "state": "open"})
+		_, _ = w.Write(body)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return &githubclient.Client{
+		BaseURL: srv.URL,
+		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:    &http.Client{Timeout: 5 * time.Second},
+		AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+	}
+}
+
+// TestFileWorkItem_EpicDerivedFromParent is the #1184 cross-boundary seam:
+// a child filing supplies only {n} and parent_epic; the handler reads the
+// parent epic issue's [E22] title via GetIssue and derives the {epic} var,
+// so the rendered title is [E22.1]. Drives the full handler ->
+// GetRepoInstallation -> GetIssue -> Apply.renderTitle -> provider chain.
+func TestFileWorkItem_EpicDerivedFromParent(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	gh := newEpicGitHubClient(t, 7788, "[E22] The parent epic")
+	s := New(Config{GitHub: gh})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "bug",
+		Summary:   "Fix the widget",
+		TitleVars: map[string]string{"n": "1"}, // epic omitted, auto-derived
+		Relations: &workItemRelations{ParentEpic: "#389"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	resp := decodeWorkItem(t, rec)
+	if resp.Title != "[E22.1] Fix the widget" {
+		t.Errorf("title = %q, want [E22.1] Fix the widget (epic derived from parent)", resp.Title)
+	}
+	if fp.captured.Item.Title != "[E22.1] Fix the widget" {
+		t.Errorf("provider Item.Title = %q, want the derived title", fp.captured.Item.Title)
+	}
+}
+
+// TestFileWorkItem_EpicDerived_TitleVarsOmitted is the binding condition (1)
+// nil-map-guard path: title_vars omitted ENTIRELY with parent_epic set must
+// derive {epic} into a freshly-allocated map, render the title, and not
+// panic. Uses a conventions type whose title_format references only {epic}
+// so the rendered title needs no {n}.
+func TestFileWorkItem_EpicDerived_TitleVarsOmitted(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	conv := workmgmt.Conventions{
+		Provider: workmgmt.Default().Provider, // github_projects -> the fake resolves
+		Types: map[string]workmgmt.ItemType{
+			"feature": {
+				TitleFormat:   "[E{epic}] {summary}",
+				BodySkeleton:  []string{"Summary"},
+				DefaultLabels: []string{"type:feature"},
+				DefaultFields: workmgmt.DefaultFields{Status: "Backlog", Complexity: "medium"},
+				EpicLink:      "optional",
+			},
+		},
+	}
+	prev := conventionsLoader
+	conventionsLoader = func(string) (workmgmt.Conventions, error) { return conv, nil }
+	t.Cleanup(func() { conventionsLoader = prev })
+
+	gh := newEpicGitHubClient(t, 7788, "[E22] The parent epic")
+	s := New(Config{GitHub: gh})
+
+	// title_vars omitted entirely (nil map): the nil-map guard must allocate.
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "Ship it",
+		Relations: &workItemRelations{ParentEpic: "#389"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201, no panic (body=%s)", rec.Code, rec.Body.String())
+	}
+	if resp := decodeWorkItem(t, rec); resp.Title != "[E22] Ship it" {
+		t.Errorf("title = %q, want [E22] Ship it", resp.Title)
+	}
+}
+
+// TestFileWorkItem_EpicDerivation_FailsClosed pins binding condition (3):
+// every epic-derivation failure mode leaves {epic} unset so the title fails
+// closed with the structured missing-placeholder 422 — never a wrong title
+// or a crash. Covers a GitHub client absent and a parent title with no
+// [E<n>] token; both assert details.missing_placeholders includes "epic".
+func TestFileWorkItem_EpicDerivation_FailsClosed(t *testing.T) {
+	cases := []struct {
+		name string
+		gh   func(t *testing.T) *githubclient.Client
+	}{
+		{"github absent", func(*testing.T) *githubclient.Client { return nil }},
+		{"parent title has no [E..] token", func(t *testing.T) *githubclient.Client {
+			return newEpicGitHubClient(t, 7788, "A plain title with no epic token")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := &fakeWorkProvider{}
+			registerFakeProvider(t, fp)
+			s := New(Config{GitHub: tc.gh(t)})
+
+			rec := fileWorkItem(t, s, workItemRequest{
+				Repo:      "kuhlman-labs/fishhawk",
+				Type:      "bug",
+				Summary:   "Fix the widget",
+				TitleVars: map[string]string{"n": "1"}, // epic cannot be derived
+				Relations: &workItemRelations{ParentEpic: "#389"},
+			}, "github:operator")
+
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+			}
+			var env errorEnvelope
+			_ = json.Unmarshal(rec.Body.Bytes(), &env)
+			if env.Error.Code != "work_item_invalid" {
+				t.Errorf("code = %q, want work_item_invalid", env.Error.Code)
+			}
+			missing, _ := env.Error.Details["missing_placeholders"].([]any)
+			if !containsStr(missing, "epic") {
+				t.Errorf("details.missing_placeholders = %v, want it to include epic", env.Error.Details["missing_placeholders"])
+			}
+			if fp.called {
+				t.Error("provider dispatched despite a fail-closed title render")
+			}
+		})
+	}
+}
+
+// TestFileWorkItem_OffSkeletonSection_Unprocessable pins binding condition
+// (2): a sections key off the type's body skeleton fails loud with a 422
+// work_item_invalid carrying details.unknown_sections — never a silent drop.
+func TestFileWorkItem_OffSkeletonSection_Unprocessable(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "chore",
+		Summary:   "Tidy up",
+		TitleVars: map[string]string{"epic": "22", "n": "7"},
+		Sections: map[string]string{
+			"Summary": "the real content",
+			"Impact":  "off-skeleton content that must not be silently dropped",
+		},
+	}, "github:operator")
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_invalid" {
+		t.Errorf("code = %q, want work_item_invalid", env.Error.Code)
+	}
+	unknown, _ := env.Error.Details["unknown_sections"].([]any)
+	if !containsStr(unknown, "Impact") {
+		t.Errorf("details.unknown_sections = %v, want it to include Impact", env.Error.Details["unknown_sections"])
+	}
+	if _, ok := env.Error.Details["expected_sections"]; !ok {
+		t.Errorf("details.expected_sections missing: %v", env.Error.Details)
+	}
+	if fp.called {
+		t.Error("provider dispatched despite an off-skeleton section")
+	}
+}
+
+// containsStr reports whether the JSON-decoded []any slice contains want.
+func containsStr(xs []any, want string) bool {
+	for _, x := range xs {
+		if s, ok := x.(string); ok && s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestFileWorkItem_Anonymous_Unauthorized asserts an unauthenticated
+// caller is rejected.
+func TestFileWorkItem_Anonymous_Unauthorized(t *testing.T) {
+	s := New(Config{})
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo: "o/r", Type: "chore", Summary: "x",
+	}, "anonymous")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+// fakeGithubAPI implements github.API so the depends_on end-to-end test can
+// drive the REAL workmgmt/github.Provider — exercising its actual
+// renderDependsOnMarker write at File time and parseDependsOnMarker read at
+// EpicChildren time, not a re-implementation. createdBody captures the body
+// the provider handed CreateIssue (where the depends_on marker is stamped);
+// subIssues is what ListSubIssues returns for the EpicChildren readback.
+type fakeGithubAPI struct {
+	createdBody string
+	subIssues   []githubclient.SubIssue
+}
+
+func (f *fakeGithubAPI) CreateIssue(_ context.Context, _ forge.CredentialScope, _ githubclient.RepoRef, p githubclient.CreateIssueParams) (*githubclient.CreatedIssue, error) {
+	f.createdBody = p.Body
+	return &githubclient.CreatedIssue{Number: 4242, NodeID: "CHILD_NODE", HTMLURL: "https://github.com/kuhlman-labs/fishhawk/issues/4242"}, nil
+}
+
+func (f *fakeGithubAPI) IssueNodeID(_ context.Context, _ forge.CredentialScope, _ githubclient.RepoRef, _ int) (string, error) {
+	return "EPIC_NODE", nil
+}
+
+func (f *fakeGithubAPI) ProjectFields(_ context.Context, _ forge.CredentialScope, _ githubclient.ProjectCoord, _ string) (*githubclient.ProjectMeta, error) {
+	return &githubclient.ProjectMeta{ProjectID: "PROJ", FieldID: "FIELD", StatusOptions: map[string]string{"Backlog": "OPT"}}, nil
+}
+
+func (f *fakeGithubAPI) ProjectItemStatus(_ context.Context, _ forge.CredentialScope, _, _, _ string) (*githubclient.ProjectItemStatus, error) {
+	return &githubclient.ProjectItemStatus{OnBoard: true, ItemID: "ITEM"}, nil
+}
+
+func (f *fakeGithubAPI) AddProjectItem(_ context.Context, _ forge.CredentialScope, _, _ string) (string, error) {
+	return "ITEM", nil
+}
+
+func (f *fakeGithubAPI) SetProjectItemSingleSelect(_ context.Context, _ forge.CredentialScope, _, _, _, _ string) error {
+	return nil
+}
+
+func (f *fakeGithubAPI) AddSubIssue(_ context.Context, _ forge.CredentialScope, _, _ string) error {
+	return nil
+}
+
+func (f *fakeGithubAPI) ListSubIssues(_ context.Context, _ forge.CredentialScope, _ string) ([]githubclient.SubIssue, error) {
+	return f.subIssues, nil
+}
+
+func (f *fakeGithubAPI) SearchIssuesByTitle(_ context.Context, _ forge.CredentialScope, _ string) ([]githubclient.IssueTitleResult, error) {
+	return nil, nil
+}
+
+func (f *fakeGithubAPI) ProjectsTokenConfigured() bool { return true }
+
+// TestFileWorkItem_DependsOn_EndToEnd is the binding-condition end-to-end
+// test: a SERIALIZED work-item filing request carrying relations.depends_on
+// flows request -> handleFileWorkItem/Apply -> the real github.Provider.File
+// (which stamps the depends_on body marker) -> EpicChildren readback (which
+// parses the marker back into edges). It integration-tests the
+// request->domain->persist->read seam in one test rather than the two halves
+// separately, and asserts a reference to a NON-child is dropped from the edge
+// set.
+func TestFileWorkItem_DependsOn_EndToEnd(t *testing.T) {
+	api := &fakeGithubAPI{}
+	provider := workmgmtgithub.New(api)
+	workmgmt.Register(provider) // registers under "github_projects" (Default().Provider)
+
+	au := newAuditFake()
+	rr := newPromptRunRepo()
+	runID := uuid.New()
+	inst := int64(99)
+	rr.getRuns[runID] = &run.Run{
+		ID:             runID,
+		Repo:           "kuhlman-labs/fishhawk",
+		State:          run.StateRunning,
+		InstallationID: &inst,
+	}
+	s := New(Config{AuditRepo: au, RunRepo: rr})
+
+	// Serialized request: a child carrying depends_on among its epic's
+	// siblings (#41, #42) plus a reference to a NON-child (#999) that the
+	// readback must drop.
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "slice C depends on A and B",
+		TitleVars: map[string]string{"epic": "22", "n": "3"},
+		Relations: &workItemRelations{ParentEpic: "#1005", DependsOn: []string{"#41", "42", "#999"}},
+		RunID:     runID.String(),
+	}, "mcp:run:"+runID.String())
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Persist: the provider stamped the depends_on marker into the created
+	// issue body.
+	if !strings.Contains(api.createdBody, "Depends on: #41, #42, #999") {
+		t.Fatalf("created body missing depends_on marker:\n%s", api.createdBody)
+	}
+
+	// Read: EpicChildren parses the stamped body back. The children set is
+	// {41, 42, 4242}; #999 is not a child and must be dropped.
+	api.subIssues = []githubclient.SubIssue{
+		{Number: 41, NodeID: "N41", Title: "slice A", Body: "## Summary\n\nslice A\n"},
+		{Number: 42, NodeID: "N42", Title: "slice B", Body: "## Summary\n\nslice B\n"},
+		{Number: 4242, NodeID: "CHILD_NODE", Title: "slice C", Body: api.createdBody},
+	}
+	res, err := provider.EpicChildren(context.Background(), workmgmt.EpicChildrenRequest{
+		Target: workmgmt.Target{Scope: forge.FromGitHubInstallationID(inst), Repo: workmgmt.Repo{Owner: "kuhlman-labs", Name: "fishhawk"}},
+		Epic:   "#1005",
+	})
+	if err != nil {
+		t.Fatalf("EpicChildren: %v", err)
+	}
+	if len(res.Children) != 3 || res.Children[0].Number != 41 || res.Children[2].Number != 4242 {
+		t.Fatalf("children = %+v, want ascending 41,42,4242", res.Children)
+	}
+	wantEdges := []workmgmt.DependsEdge{{From: 4242, To: 41}, {From: 4242, To: 42}}
+	if len(res.Edges) != len(wantEdges) {
+		t.Fatalf("edges = %+v, want %+v (the #999 non-child reference must be dropped)", res.Edges, wantEdges)
+	}
+	for i, e := range res.Edges {
+		if e != wantEdges[i] {
+			t.Fatalf("edge[%d] = %+v, want %+v", i, e, wantEdges[i])
+		}
+	}
+}
+
+// newLabeledEpicGitHubClient serves GetRepoInstallation + GetIssue where the
+// parent epic issue carries the given labels (object form) — the stub for the
+// area-derivation path (#1616). The title carries an [E22] token so {epic}
+// derivation is unaffected; labels drive area derivation.
+func newLabeledEpicGitHubClient(t *testing.T, installID int64, labels []string, getIssueErr bool) *githubclient.Client {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/{owner}/{name}/installation", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":%d}`, installID)
+	})
+	mux.HandleFunc("GET /repos/{owner}/{name}/issues/{number}", func(w http.ResponseWriter, _ *http.Request) {
+		if getIssueErr {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		labelObjs := make([]map[string]any, 0, len(labels))
+		for _, l := range labels {
+			labelObjs = append(labelObjs, map[string]any{"name": l})
+		}
+		body, _ := json.Marshal(map[string]any{"number": 389, "title": "[E22] The parent epic", "state": "open", "labels": labelObjs})
+		_, _ = w.Write(body)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return &githubclient.Client{
+		BaseURL: srv.URL,
+		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:    &http.Client{Timeout: 5 * time.Second},
+		AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+	}
+}
+
+// TestFileWorkItem_LabelCompleteness_Integration is the cross-boundary seam
+// for #1616 (verification 6): a feature filing with NO autonomy label and no
+// area (no GitHub client to derive it) drives request -> conventions Apply ->
+// provider -> response + audit. The response carries defaulted_labels
+// [autonomy:medium] and missing_label_namespaces [area]; the filed item's
+// labels include autonomy:medium; and the run-bound work_item_filed audit
+// payload carries both fields.
+func TestFileWorkItem_LabelCompleteness_Integration(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	au := newAuditFake()
+	rr := newPromptRunRepo()
+	runID := uuid.New()
+	inst := int64(99)
+	rr.getRuns[runID] = &run.Run{
+		ID:             runID,
+		Repo:           "kuhlman-labs/fishhawk",
+		State:          run.StateRunning,
+		InstallationID: &inst,
+	}
+	s := New(Config{AuditRepo: au, RunRepo: rr})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "Add the widget endpoint",
+		TitleVars: map[string]string{"epic": "22", "n": "5"},
+		Relations: &workItemRelations{ParentEpic: "#1005"},
+		RunID:     runID.String(),
+	}, "mcp:run:"+runID.String())
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	resp := decodeWorkItem(t, rec)
+	if strings.Join(resp.DefaultedLabels, ",") != "autonomy:medium" {
+		t.Errorf("response defaulted_labels = %v, want [autonomy:medium]", resp.DefaultedLabels)
+	}
+	if strings.Join(resp.MissingLabelNamespaces, ",") != "area" {
+		t.Errorf("response missing_label_namespaces = %v, want [area]", resp.MissingLabelNamespaces)
+	}
+	// The filed item's labels (as the provider received them) include the default.
+	if !containsString(fp.captured.Item.Classification.Labels, "autonomy:medium") {
+		t.Errorf("provider Item labels %v missing autonomy:medium", fp.captured.Item.Classification.Labels)
+	}
+
+	// Audit seam: the work_item_filed payload carries both completeness fields.
+	au.mu.Lock()
+	defer au.mu.Unlock()
+	var found bool
+	for _, e := range au.appended {
+		if e.Category != categoryWorkItemFiled {
+			continue
+		}
+		found = true
+		var payload map[string]any
+		if err := json.Unmarshal(e.Payload, &payload); err != nil {
+			t.Fatalf("audit payload: %v", err)
+		}
+		dl, _ := payload["defaulted_labels"].([]any)
+		if !containsStr(dl, "autonomy:medium") {
+			t.Errorf("audit defaulted_labels = %v, want it to include autonomy:medium", payload["defaulted_labels"])
+		}
+		mn, _ := payload["missing_label_namespaces"].([]any)
+		if !containsStr(mn, "area") {
+			t.Errorf("audit missing_label_namespaces = %v, want it to include area", payload["missing_label_namespaces"])
+		}
+	}
+	if !found {
+		t.Fatalf("no work_item_filed audit entry; appended=%d", len(au.appended))
+	}
+}
+
+// TestFileWorkItem_AreaDerivedFromParentEpic is the area-derivation happy path
+// (#1616, verification 7): with a stub GitHub client whose parent-epic
+// GetIssue returns labels [epic, area:backend], the filed item's labels
+// include area:backend, it appears in the response defaulted_labels, and
+// missing_label_namespaces omits area.
+func TestFileWorkItem_AreaDerivedFromParentEpic(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	gh := newLabeledEpicGitHubClient(t, 7788, []string{"epic", "area:backend"}, false)
+	s := New(Config{GitHub: gh})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "Fix the widget",
+		TitleVars: map[string]string{"n": "1"}, // epic auto-derived too
+		Relations: &workItemRelations{ParentEpic: "#389"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	resp := decodeWorkItem(t, rec)
+	if !containsString(fp.captured.Item.Classification.Labels, "area:backend") {
+		t.Errorf("filed item labels %v missing derived area:backend", fp.captured.Item.Classification.Labels)
+	}
+	if !containsString(resp.DefaultedLabels, "area:backend") {
+		t.Errorf("response defaulted_labels = %v, want it to include area:backend", resp.DefaultedLabels)
+	}
+	for _, ns := range resp.MissingLabelNamespaces {
+		if ns == "area" {
+			t.Errorf("missing_label_namespaces = %v, must omit area (it was derived)", resp.MissingLabelNamespaces)
+		}
+	}
+}
+
+// TestFileWorkItem_AreaDerivation_FailsOpen is the area-derivation fail-open
+// sibling (#1616, verification 7): a GetIssue error must NOT fail the filing —
+// it succeeds with area listed in missing_label_namespaces (derivation derived
+// nothing). Uses a feature type whose title_format needs no {epic}, so the
+// GetIssue failure does not also fail title rendering.
+func TestFileWorkItem_AreaDerivation_FailsOpen(t *testing.T) {
+	fp := &fakeWorkProvider{}
+	registerFakeProvider(t, fp)
+
+	// A conventions type that requires area + autonomy but whose title needs no
+	// {epic}, so a GetIssue error only affects area derivation.
+	conv := workmgmt.Conventions{
+		Provider: workmgmt.Default().Provider,
+		Types: map[string]workmgmt.ItemType{
+			"feature": {
+				TitleFormat:             "{summary}",
+				BodySkeleton:            []string{"Summary"},
+				DefaultLabels:           []string{"type:feature"},
+				LabelDefaults:           map[string]string{"autonomy": "autonomy:medium"},
+				RequiredLabelNamespaces: []string{"area", "autonomy"},
+				DefaultFields:           workmgmt.DefaultFields{Status: "Backlog", Complexity: "medium"},
+				EpicLink:                "optional",
+			},
+		},
+	}
+	prev := conventionsLoader
+	conventionsLoader = func(string) (workmgmt.Conventions, error) { return conv, nil }
+	t.Cleanup(func() { conventionsLoader = prev })
+
+	gh := newLabeledEpicGitHubClient(t, 7788, nil, true) // GetIssue 500s
+	s := New(Config{GitHub: gh})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "Ship it",
+		Relations: &workItemRelations{ParentEpic: "#389"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 — area derivation must fail OPEN (body=%s)", rec.Code, rec.Body.String())
+	}
+	resp := decodeWorkItem(t, rec)
+	if strings.Join(resp.MissingLabelNamespaces, ",") != "area" {
+		t.Errorf("missing_label_namespaces = %v, want [area] (derivation failed open)", resp.MissingLabelNamespaces)
+	}
+}
+
+// --- child-number discovery (#1958) ---
+
+// fakeChildNumberProvider is a workmgmt.Provider that ALSO implements the
+// optional workmgmt.EpicChildrenQuerier capability (#1958), so the handler's
+// child-number discovery seam (handler -> EpicChildrenQuerier -> NextChildNumber
+// -> rendered title) is exercised end to end. It is concurrency-safe so the
+// two-parallel-filings test can share one instance: when appendOnFile is set,
+// File records the just-filed child title so a subsequent EpicChildren reflects
+// it — the mechanism that lets serialized filings allocate distinct numbers.
+type fakeChildNumberProvider struct {
+	name string
+
+	mu           sync.Mutex
+	children     []workmgmt.EpicChild
+	epicErr      error
+	epicCalls    int
+	epicReq      workmgmt.EpicChildrenRequest
+	fileCalls    int
+	lastFileReq  workmgmt.ProviderRequest
+	filedTitles  []string
+	appendOnFile bool
+	number       int
+
+	// EpicChildren-read barrier (#1958, binding condition 1). When barrierN > 0,
+	// each EpicChildren call reports arrival and blocks until barrierN calls have
+	// arrived OR barrierWait elapses, BEFORE it snapshots f.children. This forces
+	// concurrent omitted-n filings to observe the SAME child snapshot: an
+	// implementation WITHOUT the per-epic lock overlaps both reads (both see
+	// [E7.1],[E7.2] -> both allocate [E7.3] -> collision, the test fails),
+	// whereas the correct locked implementation can never have two goroutines
+	// inside EpicChildren at once, so the lone arrival times out and the reads
+	// stay serialized (distinct [E7.3],[E7.4]) — the timeout is why the barrier
+	// exercises the race without deadlocking under the very lock it guards.
+	barrierN    int
+	barrierWait time.Duration
+	barrierArr  int
+	barrierCh   chan struct{}
+}
+
+// awaitBarrier blocks until barrierN EpicChildren calls have arrived (all
+// released together) or barrierWait elapses (a lone arrival proceeds). It is a
+// no-op when barrierN <= 0. The channel wait happens WITHOUT f.mu held so the
+// released goroutines contend for the snapshot read fairly.
+func (f *fakeChildNumberProvider) awaitBarrier() {
+	f.mu.Lock()
+	if f.barrierN <= 0 {
+		f.mu.Unlock()
+		return
+	}
+	if f.barrierCh == nil {
+		f.barrierCh = make(chan struct{})
+	}
+	ch := f.barrierCh
+	wait := f.barrierWait
+	f.barrierArr++
+	if f.barrierArr >= f.barrierN {
+		select {
+		case <-ch: // already released
+		default:
+			close(ch)
+		}
+	}
+	f.mu.Unlock()
+
+	select {
+	case <-ch:
+	case <-time.After(wait):
+	}
+}
+
+func (f *fakeChildNumberProvider) Name() string { return f.name }
+
+func (f *fakeChildNumberProvider) EpicChildren(_ context.Context, req workmgmt.EpicChildrenRequest) (*workmgmt.EpicChildrenResult, error) {
+	f.awaitBarrier() // force concurrent filings to snapshot the same children
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.epicCalls++
+	f.epicReq = req
+	if f.epicErr != nil {
+		return nil, f.epicErr
+	}
+	out := make([]workmgmt.EpicChild, len(f.children))
+	copy(out, f.children)
+	return &workmgmt.EpicChildrenResult{Children: out}, nil
+}
+
+func (f *fakeChildNumberProvider) File(_ context.Context, req workmgmt.ProviderRequest) (*workmgmt.CreatedItem, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fileCalls++
+	f.lastFileReq = req
+	f.filedTitles = append(f.filedTitles, req.Item.Title)
+	if f.appendOnFile {
+		f.children = append(f.children, workmgmt.EpicChild{Title: req.Item.Title})
+	}
+	f.number++
+	return &workmgmt.CreatedItem{
+		Provider:      f.name,
+		Number:        4242 + f.number,
+		URL:           "https://github.com/kuhlman-labs/fishhawk/issues/4242",
+		AppliedLabels: req.Item.Classification.Labels,
+		Boarded:       true,
+	}, nil
+}
+
+// registerFakeChildNumberProvider registers a child-number-capable fake under
+// the default provider id so the handler's workmgmt.Get + EpicChildrenQuerier
+// assert resolve it.
+func registerFakeChildNumberProvider(t *testing.T, p *fakeChildNumberProvider) {
+	t.Helper()
+	if p.name == "" {
+		p.name = workmgmt.Default().Provider
+	}
+	workmgmt.Register(p)
+}
+
+// TestFileWorkItem_ChildNumberDiscovered is the cross-boundary done-means seam
+// (handler -> EpicChildrenQuerier -> NextChildNumber -> rendered title): a
+// feature filing with parent_epic and no title_vars.n discovers the epic's
+// existing children server-side and files the next number, [E7.3]. It also
+// asserts EpicChildren was called with the right epic ref + target — the source
+// swap guard from the plan's risk note.
+func TestFileWorkItem_ChildNumberDiscovered(t *testing.T) {
+	fp := &fakeChildNumberProvider{children: []workmgmt.EpicChild{
+		{Number: 501, Title: "[E7.1] first child"},
+		{Number: 502, Title: "[E7.2] second child"},
+	}}
+	registerFakeChildNumberProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "Discover my number",
+		TitleVars: map[string]string{"epic": "7"}, // n omitted -> discovered
+		Relations: &workItemRelations{ParentEpic: "#389"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if fp.epicCalls != 1 {
+		t.Fatalf("EpicChildren called %d times, want 1", fp.epicCalls)
+	}
+	if fp.epicReq.Epic != "#389" {
+		t.Errorf("EpicChildren req.Epic = %q, want #389", fp.epicReq.Epic)
+	}
+	if fp.epicReq.Target.Repo.Owner != "kuhlman-labs" || fp.epicReq.Target.Repo.Name != "fishhawk" {
+		t.Errorf("EpicChildren req.Target.Repo = %+v, want kuhlman-labs/fishhawk", fp.epicReq.Target.Repo)
+	}
+	if fp.lastFileReq.Item.Title != "[E7.3] Discover my number" {
+		t.Errorf("filed title = %q, want [E7.3] Discover my number (max(1,2)+1)", fp.lastFileReq.Item.Title)
+	}
+	if resp := decodeWorkItem(t, rec); resp.Title != "[E7.3] Discover my number" {
+		t.Errorf("response title = %q, want [E7.3] Discover my number", resp.Title)
+	}
+}
+
+// TestFileWorkItem_ChildNumberExplicitOverride asserts a caller-supplied n
+// short-circuits discovery — EpicChildren is NOT called and the caller's value
+// is rendered verbatim (the override contract, mirroring existing_numbers).
+func TestFileWorkItem_ChildNumberExplicitOverride(t *testing.T) {
+	fp := &fakeChildNumberProvider{children: []workmgmt.EpicChild{{Title: "[E7.9] would yield 10"}}}
+	registerFakeChildNumberProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "Caller knows the number",
+		TitleVars: map[string]string{"epic": "7", "n": "3"},
+		Relations: &workItemRelations{ParentEpic: "#389"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if fp.epicCalls != 0 {
+		t.Errorf("EpicChildren called %d times, want 0 (explicit n overrides discovery)", fp.epicCalls)
+	}
+	if fp.lastFileReq.Item.Title != "[E7.3] Caller knows the number" {
+		t.Errorf("filed title = %q, want the caller's n rendered verbatim", fp.lastFileReq.Item.Title)
+	}
+}
+
+// TestFileWorkItem_ChildNumberDiscoveryErrorFailsClosed asserts a genuine
+// EpicChildren error fails the filing closed with 422 work_item_invalid
+// carrying details.n_discovery_failed, and NO issue is created (File is never
+// dispatched — no orphan issue).
+func TestFileWorkItem_ChildNumberDiscoveryErrorFailsClosed(t *testing.T) {
+	fp := &fakeChildNumberProvider{epicErr: errors.New("sub-issues API exploded")}
+	registerFakeChildNumberProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "Discovery will fail",
+		TitleVars: map[string]string{"epic": "7"},
+		Relations: &workItemRelations{ParentEpic: "#389"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_invalid" {
+		t.Errorf("code = %q, want work_item_invalid", env.Error.Code)
+	}
+	if got, _ := env.Error.Details["n_discovery_failed"].(string); got == "" || !strings.Contains(got, "sub-issues API exploded") {
+		t.Errorf("details.n_discovery_failed = %v, want it to carry the cause", env.Error.Details["n_discovery_failed"])
+	}
+	if fp.fileCalls != 0 {
+		t.Error("provider File dispatched despite a fail-closed discovery error")
+	}
+}
+
+// TestFileWorkItem_ChildNumberProviderWithoutCapability asserts a provider that
+// does NOT implement EpicChildrenQuerier + an omitted n falls through to
+// Apply's renderTitle missing-placeholder 422 unchanged (byte-compatible with
+// the pre-#1958 contract), listing 'n' in missing_placeholders. Discovery never
+// ran, so the 422 is NOT enriched with n_discovery_failed.
+func TestFileWorkItem_ChildNumberProviderWithoutCapability(t *testing.T) {
+	fp := &fakeWorkProvider{} // File-only, no EpicChildrenQuerier capability
+	registerFakeProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "No discovery capability",
+		TitleVars: map[string]string{"epic": "7"},
+		Relations: &workItemRelations{ParentEpic: "#389"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "work_item_invalid" {
+		t.Errorf("code = %q, want work_item_invalid", env.Error.Code)
+	}
+	missing, _ := env.Error.Details["missing_placeholders"].([]any)
+	sawN := false
+	for _, m := range missing {
+		if str, _ := m.(string); str == "n" {
+			sawN = true
+		}
+	}
+	if !sawN {
+		t.Errorf("missing_placeholders = %v, want it to list 'n'", env.Error.Details["missing_placeholders"])
+	}
+	if _, present := env.Error.Details["n_discovery_failed"]; present {
+		t.Errorf("details must NOT carry n_discovery_failed (no discovery ran): %v", env.Error.Details)
+	}
+	if fp.called {
+		t.Error("provider File dispatched despite an unresolved {n}")
+	}
+}
+
+// TestFileWorkItem_ChildNumberFirstChild asserts the first-child path: an epic
+// with no matching children yields [E7.1], NOT a crash nor a wrong number.
+func TestFileWorkItem_ChildNumberFirstChild(t *testing.T) {
+	fp := &fakeChildNumberProvider{children: nil}
+	registerFakeChildNumberProvider(t, fp)
+	s := New(Config{})
+
+	rec := fileWorkItem(t, s, workItemRequest{
+		Repo:      "kuhlman-labs/fishhawk",
+		Type:      "feature",
+		Summary:   "The first child",
+		TitleVars: map[string]string{"epic": "7"},
+		Relations: &workItemRelations{ParentEpic: "#389"},
+	}, "github:operator")
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if fp.lastFileReq.Item.Title != "[E7.1] The first child" {
+		t.Errorf("filed title = %q, want [E7.1] (first child of the epic)", fp.lastFileReq.Item.Title)
+	}
+}
+
+// TestFileWorkItem_ChildNumberConcurrentFilingsDistinct is binding condition (1):
+// two parallel omitted-n filings against the SAME epic must serialize through
+// the per-epic in-process lock and file DISTINCT consecutive numbers ([E7.3] and
+// [E7.4]) — never a collision on [E7.3].
+//
+// The barrier (barrierN:2) makes the test load-bearing rather than probabilistic:
+// EpicChildren blocks until BOTH filings arrive before either snapshots the
+// children, so an implementation WITHOUT the per-epic lock — which can run both
+// EpicChildren calls concurrently — deterministically has both read the same
+// [E7.1],[E7.2] snapshot, both allocate [E7.3], and collide (the seen-set assert
+// fails). The correct locked implementation can never have two goroutines inside
+// EpicChildren at once, so the lone arrival trips barrierWait and the reads stay
+// serialized — barrierWait (not a fixed sleep) is what lets the guarded lock pass
+// without the barrier deadlocking on an arrival that can never come.
+func TestFileWorkItem_ChildNumberConcurrentFilingsDistinct(t *testing.T) {
+	fp := &fakeChildNumberProvider{
+		children:     []workmgmt.EpicChild{{Title: "[E7.1] existing"}, {Title: "[E7.2] existing"}},
+		appendOnFile: true,
+		barrierN:     2,
+		barrierWait:  2 * time.Second,
+	}
+	registerFakeChildNumberProvider(t, fp)
+	s := New(Config{})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := fileWorkItem(t, s, workItemRequest{
+				Repo:      "kuhlman-labs/fishhawk",
+				Type:      "feature",
+				Summary:   "Concurrent",
+				TitleVars: map[string]string{"epic": "7"},
+				Relations: &workItemRelations{ParentEpic: "#389"},
+			}, "github:operator")
+			if rec.Code != http.StatusCreated {
+				t.Errorf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+
+	fp.mu.Lock()
+	titles := append([]string(nil), fp.filedTitles...)
+	fp.mu.Unlock()
+	if len(titles) != 2 {
+		t.Fatalf("filed %d titles, want 2: %v", len(titles), titles)
+	}
+	seen := map[string]bool{}
+	for _, tl := range titles {
+		seen[tl] = true
+	}
+	if !seen["[E7.3] Concurrent"] || !seen["[E7.4] Concurrent"] {
+		t.Errorf("filed titles = %v, want the distinct consecutive [E7.3] and [E7.4]", titles)
+	}
+}

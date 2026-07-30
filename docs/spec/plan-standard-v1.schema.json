@@ -1,0 +1,435 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fishhawk.dev/spec/plan-standard-v1.schema.json",
+  "title": "Fishhawk plan artifact (standard_v1)",
+  "description": "The plan-stage output produced by the agent and validated by the runner before the stage is considered successful. Frozen at Day 21 of the v0 build per MVP_SPEC.md §8 — old plans in the audit log remain readable forever; never break this schema in place. Future versions land as standard_v2, etc.",
+
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "plan_version",
+    "ticket_reference",
+    "generated_by",
+    "summary",
+    "scope",
+    "approach",
+    "verification",
+    "predicted_runtime_minutes",
+    "predicted_runtime_confidence"
+  ],
+
+  "properties": {
+    "plan_version": {
+      "type": "string",
+      "enum": ["standard_v1"],
+      "description": "Schema version the document was authored against."
+    },
+    "ticket_reference": { "$ref": "#/$defs/ticket-reference" },
+    "generated_by":     { "$ref": "#/$defs/generated-by" },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable description of the change. Rendered as the lead paragraph in the issue comment."
+    },
+    "scope":              { "$ref": "#/$defs/scope" },
+    "approach": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/approach-step" },
+      "description": "Ordered steps the agent intends to take."
+    },
+    "verification":       { "$ref": "#/$defs/verification" },
+    "risks_and_assumptions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Optional. Things the agent flagged as uncertain or assumed; surfaces in the review UI."
+    },
+    "predicted_runtime_minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Agent's estimate of how long the implement stage will take, in minutes. Used to surface scope problems early and to populate decomposition.sub_plans when the estimate exceeds the implement-stage budget."
+    },
+    "predicted_runtime_confidence": {
+      "type": "string",
+      "enum": ["low", "medium", "high"],
+      "description": "Agent's confidence in predicted_runtime_minutes. low = rough guess; medium = reasonably grounded; high = well-understood scope."
+    },
+    "decomposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rationale", "sub_plans"],
+      "description": "Optional. Populated when predicted_runtime_minutes exceeds the implement-stage budget. Stored in the audit log but not acted upon until D3/D4.",
+      "properties": {
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the work was split and how the sub-plans relate."
+        },
+        "sub_plans": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/sub-plan-summary" },
+          "description": "Ordered list of sub-plans. At least two required when decomposition is present."
+        }
+      }
+    },
+    "model_recommendation": { "$ref": "#/$defs/model-recommendation" },
+    "surface_sweep_exemptions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/surface-sweep-exemption" },
+      "description": "Optional (#1544). Machine-readable declarations that a surface-sweep lockstep pattern's named sibling correctly needs no change in this plan — the structured form of the prose 'justify why a sibling needs no change' escape hatch. The plan-gate surface sweep honors a matching (pattern, sibling) entry to suppress the would-be missing-sibling finding, and records the applied exemption in the audit payload + plan-review evidence so a bogus reason stays reviewer-challengeable (never silent). A non-matching or non-firing entry is a harmless no-op."
+    },
+    "over_cap": {
+      "type": "boolean",
+      "description": "Optional (#2053). A planner SELF-DECLARATION HINT that scope.files exceeds the resolved implement-stage max_files_changed cap. Advisory only: the plan-gate over-cap advisory is derived SERVER-SIDE from len(scope.files) vs the resolved cap and does NOT depend on this flag — no enforcement or detection path may branch on over_cap to decide whether a plan is over-cap. Set it true as a courtesy when you must emit a single plan whose scope genuinely exceeds the cap; omitting it (or setting it false) never suppresses the server's count-derived advisory."
+    },
+    "split_proposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rationale", "phases"],
+      "description": "Optional (#2055, E50.3). The ordered-phase split a plan carries when scope.files exceeds the resolved implement-stage max_files_changed cap BY COUNT. A plan over the cap by count MUST carry split_proposal or it is REJECTED server-side (plan_review_failed / category-B) REGARDLESS of the over_cap hint — the AUTHORITATIVE over-cap signal is the server-derived len(scope.files) vs the resolved cap, never over_cap (which remains an advisory courtesy). Each phase carries its own scope.files (intended at or under the cap) and depends_on edges, shaped expand->migrate->contract for compile-atomic changes. Additive-optional within standard_v1 (no major bump).",
+      "properties": {
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the work is split into these phases and how they relate."
+        },
+        "phases": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/split-phase" },
+          "description": "Ordered list of phases. At least two required; the canonical shape is expand->migrate->contract."
+        }
+      }
+    }
+  },
+
+  "$defs": {
+    "ticket-reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "url", "id"],
+      "x-coerce-principal": "url",
+      "x-coerce-defaults": {"type": "github_issue", "id": "unknown"},
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["github_issue"],
+          "description": "v0 closed set; v0.x adds linear_ticket and jira_ticket."
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Canonical URL of the originating ticket."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable identifier — e.g. \"kuhlman-labs/fishhawk#1247\"."
+        }
+      }
+    },
+
+    "generated-by": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "model", "timestamp"],
+      "x-coerce-principal": "agent",
+      "x-coerce-defaults": {"model": "unknown", "timestamp": "<<runtime:now>>"},
+      "properties": {
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Agent identifier matching the workflow spec's executor.agent."
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Specific model used (e.g. claude-opus-4-7)."
+        },
+        "version": {
+          "type": "string",
+          "description": "Optional. Model version or build SHA when agent reports it."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 timestamp of generation. The runner wall-clock at agent invocation."
+        }
+      }
+    },
+
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["files"],
+      "properties": {
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/scope-file" },
+          "description": "Files the agent intends to create, modify, or delete."
+        },
+        "estimated_lines_changed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Rough estimate. Used by reviewers to gauge change size; not enforced."
+        }
+      }
+    },
+
+    "scope-file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "operation"],
+      "x-coerce-principal": "path",
+      "x-coerce-defaults": {"operation": "modify"},
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Repo-relative path."
+        },
+        "operation": {
+          "type": "string",
+          "enum": ["create", "modify", "delete"]
+        }
+      }
+    },
+
+    "approach-step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step", "description"],
+      "properties": {
+        "step": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["test_strategy", "rollback_plan"],
+      "properties": {
+        "test_strategy": {
+          "type": "string",
+          "minLength": 1,
+          "description": "How the change will be tested. Free-form prose; reviewers expect concrete tests, not just \"add tests\"."
+        },
+        "rollback_plan": {
+          "type": "string",
+          "minLength": 1,
+          "description": "How a regression would be undone. \"Revert PR\" is a valid answer for purely-additive changes; data migrations need more."
+        },
+        "acceptance_criteria": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/acceptance-criterion" },
+          "x-intended-required": true,
+          "description": "Optional (ADR-049 #3, E31 wave 0). The structured, provenance-tagged acceptance-criteria contract. Each criterion's id is the join key threaded across plan → acceptance execution → evidence → triage → feedback. Annotated x-intended-required: a future standard version promotes this to required after an E31 soak; additive-optional today."
+        },
+        "out_of_scope": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Optional. Statements of what this change deliberately does NOT cover, so reviewers and downstream acceptance don't treat an omission as a gap."
+        }
+      }
+    },
+
+    "acceptance-criterion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "statement", "source"],
+      "description": "One acceptance criterion within verification.acceptance_criteria. The id is the unique join key across plan → acceptance execution → evidence → triage → feedback.",
+      "allOf": [
+        {
+          "if": {
+            "properties": { "source": { "const": "inferred" } },
+            "required": ["source"]
+          },
+          "then": { "required": ["rationale"] }
+        },
+        {
+          "if": {
+            "properties": { "skip_expected": { "const": true } },
+            "required": ["skip_expected"]
+          },
+          "then": { "required": ["expectation_basis"] }
+        }
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$",
+          "description": "Slug identifier, unique within acceptance_criteria. The join key that ties this criterion to its downstream execution, evidence, triage, and feedback records."
+        },
+        "statement": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The acceptance criterion itself — what must hold for the change to be accepted."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["explicit", "inferred"],
+          "description": "Provenance: explicit = stated in the ticket/spec; inferred = the agent derived it. An inferred criterion must carry a rationale."
+        },
+        "source_ref": {
+          "type": "string",
+          "description": "Optional. Pointer to where an explicit criterion came from (e.g. an issue anchor or spec section)."
+        },
+        "rationale": {
+          "type": "string",
+          "description": "Why the agent inferred this criterion. Required when source = inferred (enforced by the if/then conditional); optional otherwise."
+        },
+        "blocking": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether failing this criterion blocks acceptance. Defaults to true; downstream consumers apply the default when omitted."
+        },
+        "verify_hint": {
+          "type": "string",
+          "description": "Optional. A hint to the acceptance executor on how to verify this criterion."
+        },
+        "preconditions": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional. Preconditions that must hold before this criterion can be verified."
+        },
+        "skip_expected": {
+          "type": "boolean",
+          "description": "Optional (#1748). Marks a criterion the acceptance agent cannot validate against the localhost preview — its trigger needs an external event the default-deny egress sandbox cannot produce. When true, expectation_basis is required (enforced by the presence-aware if/then conditional). A plan whose EVERY criterion is so marked short-circuits acceptance dispatch to a passed verdict (basis all-skip-with-basis). Omitted on a legacy criterion never triggers the then-branch."
+        },
+        "expectation_basis": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Required when skip_expected is true (#1748). Cites where the criterion's expectation is actually validated — e.g. the integration / end-to-end test with a fake that exercises the externally-triggered behavior."
+        }
+      }
+    },
+
+    "sub-plan-summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "scope_hint", "predicted_runtime_minutes", "predicted_runtime_confidence"],
+      "x-coerce-principal": "title",
+      "x-coerce-defaults": {"scope_hint": "", "predicted_runtime_minutes": 1, "predicted_runtime_confidence": "low"},
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Short title for this sub-plan. Must be unique within decomposition.sub_plans."
+        },
+        "scope_hint": {
+          "type": "string",
+          "description": "Brief description of what this sub-plan covers. Helps the reviewer understand the split."
+        },
+        "scope": {
+          "$ref": "#/$defs/scope",
+          "description": "Optional. The files THIS sub-plan's slice will touch. When present, the decomposition fan-out child for this sub-plan narrows its run scope (scope_handoff commit bounding and scope-drift detection) to these files instead of inheriting the parent plan's full scope.files. Omitted means the child inherits the parent's full scope."
+        },
+        "depends_on": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 },
+          "description": "0-based indices of sibling sub_plans this slice depends on; run_children dispatches in topological waves (omitted/empty = no dependency, first wave)."
+        },
+        "predicted_runtime_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Agent's estimate of how long this sub-plan's implement stage will take."
+        },
+        "predicted_runtime_confidence": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "description": "Agent's confidence in this sub-plan's predicted_runtime_minutes."
+        },
+        "model_recommendation": {
+          "$ref": "#/$defs/model-recommendation",
+          "description": "Optional. The model recommendation for THIS sub-plan's decomposition child. Resolved through the same chokepoint as the top-level model_recommendation, so a decomposed child ratifies its own slice's recommendation at its plan gate. Omitted means the child has no per-slice recommendation."
+        }
+      }
+    },
+
+    "split-phase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "scope"],
+      "description": "One phase within split_proposal.phases (#2055). Carries its own scope.files (intended at or under the resolved implement-stage max_files_changed cap so each phase ships as its own within-cap plan) and depends_on edges; phases are shaped expand->migrate->contract for compile-atomic changes.",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Short title for this phase. Must be unique within split_proposal.phases."
+        },
+        "scope_hint": {
+          "type": "string",
+          "description": "Brief description of what this phase covers. Helps the reviewer understand the split."
+        },
+        "scope": {
+          "$ref": "#/$defs/scope",
+          "description": "The files THIS phase will touch. Intended at or under the resolved implement-stage max_files_changed cap so each phase ships as its own within-cap plan."
+        },
+        "depends_on": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 },
+          "description": "0-based indices of sibling phases this phase depends on; mirrors decomposition.sub_plans depends_on. Shaped expand(0) <- migrate(1) <- contract(2) for the canonical compile-atomic split."
+        }
+      }
+    },
+
+    "model-recommendation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["implement_model", "rationale", "complexity_assessed"],
+      "description": "Optional. The agent's complexity-informed recommendation for which model should execute the implement stage (#1013). Advisory: the operator ratifies or overrides it at the plan-approval gate, and the resolved model is validated against the deployment's per-adapter allowed-model set. Omitted means no recommendation — the implement-model resolver falls through to the workflow spec's executor.model, then the deployment default.",
+      "properties": {
+        "implement_model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Model identifier the agent recommends for the implement stage (e.g. claude-opus-4-8). Routed to the runner adapter as the model override when this rung wins the resolution ladder (deployment default < spec executor.model < plan model_recommendation < operator gate decision)."
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why this model fits the assessed complexity. Rendered alongside the recommendation in the plan-review surface."
+        },
+        "complexity_assessed": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "description": "The agent's assessment of the change's complexity, informing the recommendation. Stamped onto calibration history so per-model-per-complexity outcomes accumulate."
+        }
+      }
+    },
+
+    "surface-sweep-exemption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pattern", "sibling", "reason"],
+      "description": "One machine-readable surface-sweep exemption (#1544): a declaration that the named lockstep pattern's named sibling correctly needs no change in this plan. The plan-gate surface sweep suppresses the missing-sibling finding only for a sibling actually absent from scope.files whose (pattern, sibling) matches; the applied exemption is surfaced to reviewers as a challengeable justification.",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The surface-sweep pattern's name, exactly as surfaced in the plan-gate surface-coupling sibling map (e.g. \"actor @-mention render surfaces\")."
+        },
+        "sibling": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Repo-relative path of the pattern sibling that correctly needs no change in this plan."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the sibling correctly needs no change. Rendered to plan reviewers as a challengeable justification, so a bogus reason is not silent."
+        }
+      }
+    }
+  }
+}

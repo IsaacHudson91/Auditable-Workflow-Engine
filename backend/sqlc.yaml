@@ -1,0 +1,300 @@
+# sqlc configuration per ADR-002 (#66).
+#
+# Single config covers every feature in this module. Each feature
+# keeps its own queries.sql; sqlc emits typed Go alongside the
+# feature in internal/<feature>/db.
+
+version: "2"
+
+sql:
+  - engine: "postgresql"
+    queries: "internal/run/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "rundb"
+        out: "internal/run/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/campaign/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "campaigndb"
+        out: "internal/campaign/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/account/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "accountdb"
+        out: "internal/account/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/refinement/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "refinementdb"
+        out: "internal/refinement/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/artifact/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "artifactdb"
+        out: "internal/artifact/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/mcptoken/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "mcptokendb"
+        out: "internal/mcptoken/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/scopeamendment/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "scopeamendmentdb"
+        out: "internal/scopeamendment/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/concern/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "concerndb"
+        out: "internal/concern/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/audit/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "auditdb"
+        out: "internal/audit/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/signing/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "signingdb"
+        out: "internal/signing/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/approval/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "approvaldb"
+        out: "internal/approval/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/webhook/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "webhookdb"
+        out: "internal/webhook/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+
+  - engine: "postgresql"
+    queries: "internal/apitoken/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "apitokendb"
+        out: "internal/apitoken/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/auth/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "authdb"
+        out: "internal/auth/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/stagecheck/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "stagecheckdb"
+        out: "internal/stagecheck/db"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_json_tags: true
+        json_tags_case_style: "snake"
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true

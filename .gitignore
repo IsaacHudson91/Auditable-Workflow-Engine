@@ -1,0 +1,107 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+dist/
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+coverage.txt
+coverage.html
+
+# Go workspace file is committed for the Fishhawk monorepo (see ADR-014).
+# go.work.sum is generated and not committed.
+go.work.sum
+
+# Dependency directories (rarely used; modules are the default)
+vendor/
+
+# Build artifacts
+build/
+out/
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs
+*.log
+logs/
+
+# Node / frontend build artifacts (will land with E7.1)
+node_modules/
+.pnpm-store/
+.cache/
+.eslintcache
+.parcel-cache/
+.vite/
+
+# Local Fishhawk runtime state (when the product can produce it)
+.fishhawk/runs/
+.fishhawk/cache/
+
+# Go build artifacts produced when running `go build` inside a module
+# subdirectory (default output is the package name as a binary in cwd).
+# Repo-canonical binaries live in /bin (already ignored above).
+backend/fishhawkd
+backend/fishhawk-mcp
+runner/fishhawk-runner
+cli/fishhawk
+verifier/fishhawk-verify
+# go build invoked from repo root with `./<module>/cmd/<name>/` produces
+# a binary in cwd named after the package.
+/fishhawkd
+/fishhawk-mcp
+/fishhawk-runner
+/fishhawk
+/fishhawk-verify
+
+# scripts/dev runtime state (PID files). Numbered variants (dev 2.pid,
+# dev 3.pid, …) appear when multiple dev loops run; ignore them all so
+# they never leak into a scope-bounded commit as drift (#581). The
+# tracked .fishhawk/workflows.yaml is unaffected (not a .pid file).
+.fishhawk/*.pid
+.fishhawk/dev.nonce
+
+# === Secrets & credentials (auto-added by batch manager) ===
+.env
+*.env
+*.env.*
+.env.local
+.env.production
+.env.staging
+*.pem
+*.key
+*.p12
+*.pfx
+secrets.json
+secrets.yaml
+secrets.yml
+credentials.json
+service-account*.json
+terraform.tfvars
+terraform.tfvars.json
+.kubeconfig
+kubeconfig
+# === End secrets ===

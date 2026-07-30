@@ -1,0 +1,267 @@
+# fishhawk CLI
+
+Command-line interface for the Fishhawk control plane. Wraps the HTTP API documented in `docs/api/v0.openapi.yaml` so users can drive runs from a terminal.
+
+This directory is its own Go module (`github.com/kuhlman-labs/fishhawk/cli`) so it can be released independently of the backend and runner. Per ADR-014 (#78), the multi-module workspace lets each component carry its own version tag.
+
+## Layout
+
+- `cmd/fishhawk/` — the binary entrypoint. Subcommand dispatch in `main.go`, per-command flags in `run.go`, validate logic in `validate.go`.
+- `internal/httpclient/` — typed wrapper around the backend API. Marshals `CreateRunInput`, decodes `Run`, surfaces `*APIError` for non-2xx responses.
+- `internal/spec/` — workflow-spec validator. Embeds `workflow-v0.schema.json` (mirrored from `docs/spec/`; the schema-sync diff in CI fails if the copies drift) and runs JSON Schema validation locally so users iterate on errors before opening a PR.
+- `internal/version/` — build-version package; set via `-ldflags` at release time.
+
+## Status
+
+E6.1 (#55), E6.2 (#33), E6.3 (#34), E6.4 (#35), E6.5 (#36) shipped: scaffold + `run start`, `run status`, `run list`, `run cancel`, `run open`, `validate`. E18.1 (#332), E18.2 (#333), E18.3 (#334), E18.4 (#335), E18.5 (#336) added `plan approve`, `plan reject`, `run retry`, `audit list`, `audit tail`. E23.8 (#1388) added `deploy status`, `deploy approve`, `deploy reject`, `deploy rollback`. E25.9 (#1448) added `campaign start`, `campaign status`, `campaign list`, `campaign resume`. E29.3 (#1504) added `init`. E9.4 (#1607) added `export`. E32.3 (#1550) added `run watch`. E39.3 (#1708) added `token login` / `token list` (OAuth device-flow, user-bound tokens) and the local credential store. E33.5 (#1590) added `release preview`, `release prepare`, `release cut`, `release publish`.
+
+## Subcommands
+
+```
+fishhawk run start    --repo R --workflow W --workflow-sha S [--trigger-ref REF] [--upstream-run-id UUID]
+fishhawk run status   <run-id> [--output text|json]
+fishhawk run list     [--repo R] [--workflow W] [--state S] [--limit N] [--cursor C]
+fishhawk run cancel   <run-id>
+fishhawk run open     <run-id> [--print-url]
+fishhawk run retry    <stage-id> [--output text|json]
+fishhawk run watch    <run-id> [--stage TYPE] [--until terminal|amendment|any] [--poll N] [--max-duration D]
+fishhawk plan approve <run-id> [--reason R] [--output text|json]
+fishhawk plan reject  <run-id> [--reason R] [--output text|json]
+fishhawk token login  [--provider github] [--client-id ID]
+fishhawk token list
+fishhawk deploy status   <run-id> [--output text|json]
+fishhawk deploy approve  <run-id> --environment ENV [--override-freeze] [--reason R] [--output text|json]
+fishhawk deploy reject   <run-id> [--reason R] [--output text|json]
+fishhawk deploy rollback <run-id> [--output text|json]
+fishhawk release preview --repo R --from REF --to REF [--output text|json]
+fishhawk release prepare --repo R --from REF --to REF --stage-id UUID [--output text|json]
+fishhawk release cut     --repo R --run-id UUID --artifact-id UUID --version V [--stage-id UUID] [--bump-level L] [--output text|json]
+fishhawk release publish --repo R --tag T --run-id UUID --artifact-id UUID [--stage-id UUID] [--output text|json]
+fishhawk campaign start  --repo R --epic E [--pause-policy P] [--operator-agent <json|@file>] [--output text|json]
+fishhawk campaign status <campaign-id> [--output text|json]
+fishhawk campaign list   [--repo R] [--state S] [--limit N] [--cursor X]
+fishhawk campaign resume <campaign-id> [--output text|json]
+fishhawk audit list   <run-id> [--category C] [--stage UUID] [--limit N] [--cursor X] [--output text|json]
+fishhawk audit tail   <run-id> [--interval D] [--output text|json] [--max-polls N]
+fishhawk diagnose     <run-id> [--output text|json]
+fishhawk report-issue <run-id> [--kind bug|feature] [--description T] [--include-free-text] [--output text|json]
+fishhawk export       [--from RFC3339] [--to RFC3339] [--repo owner/name] [--run UUID]... [--limit N] [--csv] [--out PATH]
+fishhawk init         [--preset low|medium|high] [--working-dir D] [--budget-usd N] [--single-reviewer] [--human-gates ids] [--force] [--repo owner/name]
+fishhawk validate     [path]                   # default: .fishhawk/workflows.yaml
+fishhawk doctor       [--repo owner/name] [--working-dir D] [--runner-binary P] [--spec-only]
+fishhawk version
+```
+
+`doctor` runs the local-loop preflight: it checks the Docker stack (daemon, postgres, minio), backend reachability + token acceptance, the committed workflow spec, the runner binary, MCP registration, the git remote/working tree, `gh` auth, and cross-binary version/schema drift. Each rung prints `ok` / `warn` / `fail` plus a remediation hint; the command exits non-zero if any rung fails (warnings alone still exit 0).
+
+`--spec-only` runs just the two environment-free rungs — **workflow spec present** (schema validity) and **execution path configured** (every stage declares an executor) — and skips every docker/backend/token/MCP/git/gh/onboarding rung. It is the fresh-repo quick-validate path: a repo whose sole Fishhawk artifact is a generated `.fishhawk/workflows.yaml` exits 0 with no local Fishhawk environment, while a missing or schema-invalid spec still fails closed (exit non-zero). Use it right after `fishhawk init` to confirm the scaffolded spec is valid before wiring up the backend, token, and execution path.
+
+Since E29.5 `doctor` also runs a per-repo **onboarding preflight** — the prerequisites that make a repo *look* onboarded but wedge on the first run. Four rungs are read from the backend readiness endpoint (`GET /v0/onboarding/readiness`): **app installed** (the Fishhawk GitHub App on the target repo), **reviewer available: `<provider>`** per spec-declared reviewer (carrying the adapter's missing-env hint), **token scope adequate** (the run-driving scope subset, with the missing scopes named), and **workflow spec (committed) valid** (the spec on the repo's default branch parses + validates). A fifth rung, **execution path configured**, is checked client-side against the discovered `.fishhawk/workflows.yaml`: it fails when *any* stage declares no executor, naming the unconfigured stage(s). The onboarding rungs target the repo named by `--repo owner/name`; when omitted it is auto-detected from the working dir's git origin, and an unresolved repo degrades to a single warning rather than failing the command. See `docs/onboarding.md` for the full check list and remediations.
+
+`init` is the primary onboarding surface: it scaffolds a repo for Fishhawk in one command. It resolves the repo root (walks up from `--working-dir` to the `.git` boundary), writes a schema-valid `.fishhawk/workflows.yaml` from `--preset` (low/medium/high, default medium) plus optional deltas (`--budget-usd` overrides the weekly advisory cost ceiling; `--single-reviewer` drops the Codex agent reviewer; `--human-gates id,id` keeps human gates only on the named stages), then ensures the managed agent-docs bridge (AGENTS.md block + CLAUDE.md `@AGENTS.md` import). It reuses the E29.1 preset generator (which validates its output and fails closed on an invalid delta) and the E29.2 bridge package (idempotent). The spec write is **non-destructive**: an existing `.fishhawk/workflows.yaml` is refused (exit non-zero, file untouched) unless `--force`. `init` then prints the three out-of-band prerequisites it does not perform — install the GitHub App, issue an operator token, and configure the execution path (`.github/workflows/fishhawk.yml`, `vars.FISHHAWK_BACKEND_URL`, reviewer API-key secrets) — and closes by running the `doctor` preflight. A `doctor` failure does not fail `init`: the scaffold succeeded, so `init` reports the issues and still exits 0. See `docs/onboarding.md` for the full flow.
+
+`diagnose` prints a run's **product-facts-only** diagnostic bundle (`GET /v0/runs/{id}/diagnostics`): run id, stage states, the failing stage's category + audit surface, audit sequence range, build versions + git SHAs, workflow spec hash, and runner kind. It is pure read — the bundle carries no diffs, paths, prompts, or free text, so it is safe to attach to an upstream Fishhawk product report.
+
+`report-issue` files a deduped, audited **upstream Fishhawk product** bug or feature request (`POST /v0/runs/{id}/product-reports`), carrying the run's auto-collected diagnostic bundle. The destination is the fixed product repo, not the run's repo. By default the report carries **product facts only**; a dedup hit on the failure fingerprint appends an occurrence comment instead of opening a duplicate. Operator free text (`--description`) crosses the egress boundary **only** with the explicit `--include-free-text` consent flag, and is run through secret-redaction server-side first — without the flag the description is dropped with a warning. Egress requires the run's own run-bound token, and a per-repo `product_feedback` kill-switch returns `product_feedback_disabled`.
+
+`export` assembles a **complete** compliance export for external verification (`GET /v0/audit/export`, or `GET /v0/audit/export.csv` with `--csv`). The two endpoints bound each page to whole runs and ride the partiality signal on response headers (`X-Fishhawk-Export-Complete` / `X-Fishhawk-Export-Next-Cursor`) because the JSON body is the verifier's strict three-field Export v1 shape (`{schema, exported_at, runs}`, decoded with `DisallowUnknownFields`) and cannot carry a cursor field. `export` follows that continuation automatically: it fetches pages until the server reports complete, unions the per-page `runs` maps byte-for-byte (each run subtree is kept as raw JSON so the entry hashes and signatures still verify), and emits ONE assembled file that is exactly the verifier's Export v1 wire shape. The global (run-less) chain partition rides the first page only under the reserved nil-UUID key, so the union is disjoint; a run key appearing on two pages, or a page reporting incomplete with no continuation cursor, is a hard error rather than a silent merge or an infinite loop. `--csv` concatenates the CSV pages instead, keeping only the first page's header row. Filter selection is server-authoritative: pass `--run UUID` (repeatable) **or** the `--repo`/`--from`/`--to` filter shape — the two modes are mutually exclusive and the CLI renders the server's `validation_failed` verbatim rather than pre-checking. `--out PATH` writes the assembled file atomically (temp file + rename), so a mid-pagination failure never leaves a partial file at the destination; without `--out` the export streams to stdout.
+
+### External verification
+
+`export` is the producer half of the audit-grade external-verification flow (ADR-008 / ADR-054):
+
+1. Issue a `read:audit-export`-scoped token for the auditor (or run `export` yourself with an operator token).
+2. `fishhawk export --from <RFC3339> --to <RFC3339> --repo owner/name --out export.json` (or `--run <UUID>` for an explicit set; add `--csv` for the spreadsheet rendering).
+3. Hand `export.json` — which carries each run's public signing key and full chained audit trail — to the external party.
+4. The external party runs `fishhawk-verify --export export.json`. It recomputes every entry hash and chain link with no backend trust required and exits `0` (every chain verified), `1` (one or more issues, e.g. `kind=hash_mismatch` for a tampered entry), or `2` (usage error: missing flag, unreadable file, malformed JSON).
+
+A worked example of this flow, run against Fishhawk's own development audit log
+and published with provenance + verification instructions, lives at
+[`docs/compliance/`](../docs/compliance/) (E9.6 / #1609).
+
+`run retry` takes a **stage** id, not a run id — retry is stage-scoped per the state machine. Pick the failed stage from `fishhawk run status <run-id> --output json` (`.stages[].id`).
+
+`run start --upstream-run-id UUID` names the upstream `feature_change` run whose `ci_green` / `review_merged` a standalone deploy-only `release` run's `required_upstream` pre-flight gate evaluates (E23.11 / #1417). Distinct from `parent_run_id` — a deploy-gate safety reference, not a lineage link. The value is validated locally as a well-formed UUID before the round-trip; a malformed value exits with usage error without calling the backend.
+
+`deploy` drives a run's deploy stage from the terminal. `deploy status` shows the deploy stage state plus the persisted `deployment` artifact (environment, ref, external run URL, outcome, and a rollback handle when one exists), or `deployment: (not yet recorded)` when no deployment has been attached yet. `deploy approve` / `deploy reject` decide the deploy stage's pre-execution gate through the same approvals endpoint as `plan`; `deploy approve` additionally requires the `write:deploy` scope, enforced server-side (ADR-038 / #1390) — a token without it surfaces a `403 insufficient_scope` (`required_scope: write:deploy`) verbatim. `deploy approve` requires `--environment=<allowed_env>` (one of the deploy stage's `allowed_environments`); the CLI composes it into the approval comment as `--environment=<env>`, which the backend deploy pre-flight parses (an absent or disallowed value is rejected `422 deploy_environment_not_allowed`). Pass `--override-freeze` to permit a deploy during a declared `change_freeze` (it appends a standalone `--override-freeze` token to the comment; only meaningful when the deploy stage declares `change_freeze`). `--reason` stays free-text and is appended after the flags — but it is rejected if it carries a standalone `--override-freeze` token unless `--override-freeze` is also set, and `--environment` must be a single whitespace-free token, so neither can smuggle a flag past the pre-flight. This composition is byte-for-byte identical to the MCP `fishhawk_approve_deploy` tool. `deploy reject` needs no environment and routes through the standard advance path. `deploy rollback` re-dispatches the same delegating pipeline down its rollback path (Fishhawk holds no prod credentials, so a rollback is just another delegating trigger); it only applies to a settled deploy (`409 deploy_not_settled` otherwise) and a run whose cached spec carries a delegating deploy stage (`422 rollback_unconfigured` otherwise).
+
+`release` drives the operator release loop from the terminal (E33.5 / #1590, ADR-051). `release preview --repo R --from REF --to REF` renders the release notes for the ref range **without persisting** — the backend returns `text/markdown`, so `--output text` writes the markdown verbatim and `--output json` wraps it as `{"markdown": "..."}`. The rendered notes carry an advisory `suggested bump:` semver hint. `release prepare` persists those same rendered notes as a `release_notes` artifact keyed to `--stage-id` (a required, locally-validated UUID — artifacts are stage-scoped), echoing the artifact id + content hash + markdown; the artifact id feeds `cut` and `publish`. `release cut --repo R --run-id UUID --artifact-id UUID --version V` records the operator's ratified version decision as a `release_cut` audit entry on the run's chain (`--bump-level` is an optional advisory level recorded verbatim; `--stage-id` optionally keys the entry). **`cut` records the decision only — Fishhawk pushes no git tag.** Tagging the release stays a human `git tag` / `git push` action per the delegating posture (Fishhawk holds no push credentials for your release tags), and the text output prints a `note:` reminding you to push the tag yourself. `release publish --repo R --tag T --run-id UUID --artifact-id UUID` writes the persisted notes markdown to the existing GitHub Release body + fixed-name asset and records a `release_published` audit entry; it is idempotent on content hash server-side, and the `published` / `idempotent` flags in the output distinguish a real publish from a no-op re-invoke. All four verbs are authenticated; `prepare`, `cut`, and `publish` are writes requiring the `write:runs` scope (a token without it surfaces `403 insufficient_scope` verbatim). Run-id, artifact-id, and stage-id values are validated locally as well-formed UUIDs before the round-trip; a malformed value exits with a usage error without calling the backend.
+
+`campaign` drives a campaign — the parent record of an epic-driven multi-issue run (ADR-047 / #1437) — from the terminal. `campaign start --repo R --epic E` mints a campaign from an epic ref (`issue:N`, `#N`, `N`, or a `.../issues/N` URL; normalized to the canonical `issue:N` the API expects) by decomposing the epic's child issues into a wave-ordered DAG; `--pause-policy pause_campaign|pause_item` (validated locally before the round-trip) sets what the auto-driver pauses on a gate hand-off, omitted to take the backend default. `--operator-agent <json|@file>` sets an optional campaign-level `operator_agent` delegation override (literal JSON, or `@path` to read it from a file; validated as JSON locally) that wholesale-replaces — never merges with — every issue-run's per-workflow `operator_agent` contract for the whole campaign; an explicit `{}` is a valid override that delegates no knobs (page on every action), and omitting the flag leaves each issue-run on its workflow default. `campaign status <campaign-id>` renders the campaign block, the distilled `next_action` (action + issue ref + detail), and a per-issue run grid (one line per item: issue ref, state, and its run id or `-` when unlinked). `campaign list` pages campaigns (`created_at` descending) with optional `--repo` / `--state` filters. `campaign resume <campaign-id>` hands a paused campaign back to the auto-driver after a human owned a run gate; a campaign with nothing to resume surfaces `409 campaign_not_paused`, and a token missing `write:campaigns` (required by `start` and `resume`) surfaces `403 insufficient_scope` verbatim.
+
+`token` mints and inspects **user-bound** Fishhawk tokens via the GitHub OAuth device flow (E39.3 / #1708). `token login` (a) resolves the OAuth App `client_id` — from `--client-id` / `FISHHAWK_OAUTH_CLIENT_ID` when set, otherwise from the backend's discovery endpoint `GET /v0/tokens/login` (a backend with no OAuth configured answers `503 tokens_unconfigured`, surfaced verbatim); (b) drives the device flow, printing the `user_code` + `verification_uri` to stderr and polling until you authorize in the browser (handling `authorization_pending` / `slow_down` / `expired_token` / `access_denied`); (c) POSTs the resulting GitHub access token to the backend mint endpoint `POST /v0/tokens/login`, which **re-verifies** it server-side, applies the operator-permission gate, and issues a token stamped `auth_method=oauth`; and (d) stores the minted token in the local credential store, then prints the provider-qualified subject (`github:<login>`), the granted scope, and an expiry hint (v0 tokens do not expire). `--provider` defaults to `github` and is the only provider supported today (any other value is rejected before a network call). `token list` prints the stored credentials — one block per backend URL, showing subject / scope / provider / expiry — without contacting any backend, and never prints the bearer secret itself.
+
+The credential store is a single JSON file at `$XDG_CONFIG_HOME/fishhawk/credentials` (falling back to `~/.config/fishhawk/credentials`), written mode `0600` (the directory `0700`) because it holds live bearer secrets. It maps a backend URL to the credential minted for it, so one store can hold tokens for several backends. **Token precedence:** every subcommand resolves its bearer token as `--token` / `FISHHAWK_TOKEN` first — an explicit flag/env value **always wins** — and only falls back to the stored credential (keyed by `--backend-url`) when that is empty. A missing or unreadable store degrades silently to no token, so dev backends with stubbed auth keep working.
+
+`run watch` is the operator's **blocking wait-for-a-stage-to-settle** verb (E32.3 / #1550). Launch it (typically detached) alongside a `fishhawk_dispatch_stage` to block until a stage settles instead of grepping the per-run runner log for a guessed event name — the fragile contract that silently stalled runs when the guessed name never appeared. It resolves the stage id from `--stage <type>` (default `implement`; the operator passes a stage TYPE, not a raw id), then polls two already-existing long-poll endpoints: the durable `(run_id, stage_id)` stage-wait (`GET /v0/runs/{run_id}/stages/{stage_id}?wait`, #1252) and, when `--until` is `amendment` or `any`, the run's pending scope amendments (`GET /v0/runs/{run_id}/scope-amendments?wait`, #1035). `--until terminal|amendment|any` (default `any`) selects the settle condition. It exits with a distinct code per outcome class — `0` terminal-ok (the stage settled succeeded or a parked `awaiting_*` state), `1` failed (state `failed` or a non-nil `failure_category`) OR a transport/lookup error, `3` amendment-pending, `4` timeout (`--max-duration` elapsed, default 50m) — and writes **exactly one** JSON summary line to stdout (`{run_id, stage_id, stage_type, until, outcome, state, exit_code}`, `outcome` one of `terminal_ok|failed|amendment_pending|timeout|error`) so a caller can `jq` the last stdout line regardless of exit class. A settled stage ends the wait for **every** `--until` mode, including `amendment` — once the stage is terminal no amendment can arrive, so `--until amendment` returns the terminal outcome rather than hanging. `--poll` is the per-iteration stage-wait long-poll seconds (default 15, clamped to the backend's 30s cap). It changes no backend or runner code; it reuses endpoints that already exist.
+
+`audit list` outputs NDJSON (one entry per line) when `--output json` is set so a long page can be piped through `head`/`tail` without breaking the parser.
+
+`audit tail` polls the audit endpoint on a configurable interval (default 2s, minimum 500ms) and prints new entries as they land. It exits cleanly on Ctrl-C. There's no server-side SSE today — if streaming demand grows we'd add one and migrate the client.
+
+## Local-runner spawn (`fishhawk runner start`, E22.9 / #407)
+
+`fishhawk runner start --run-id … --stage-id … --workflow … --stage …` (`cmd/fishhawk/runner.go`) is a thin wrapper
+around the `fishhawk-runner` binary. It composes the runner's argv from the operator's config — backend URL via
+`--backend-url`, token via the `FISHHAWK_API_TOKEN` env — auto-detects `--github-repo` from
+`git remote get-url origin` when not set, and defaults `--no-pr` on (the operator commits themselves).
+
+- **Test seams:** three seams (`runnerStartCommand`, `runnerBinaryLookPath`, `gitRemoteOriginURL`) let unit tests
+  assert on the constructed argv without actually spawning the binary.
+- **Binary resolution order:** `--runner-binary` flag > `FISHHAWK_RUNNER_BIN` env > `exec.LookPath("fishhawk-runner")`.
+
+It closes the Phase C dev loop with #406's runner flags as the substrate.
+
+## Campaign command internals (E25.9 / #1448)
+
+`cmd/fishhawk/campaign.go` (`campaign start|status|list|resume`, documented above) is a thin terminal surface over the
+E25.4 campaign REST endpoints — `POST /v0/campaigns`, `GET /v0/campaigns/{id}/status`, `GET /v0/campaigns`, and
+`POST /v0/campaigns/{id}/resume` — via the typed `CreateCampaign`/`GetCampaignStatus`/`ListCampaigns`/`ResumeCampaign`
+client methods in `internal/httpclient/`.
+
+History: the campaign `operator_agent` override (E25.12 / #1451) was **deferred on the CLI** when E25.9 shipped —
+wiring `campaign start --operator-agent '<json>'` required adding the field to `httpclient.CreateCampaignInput`
+(`cli/internal/httpclient/httpclient.go`), which fell outside that slice's scope (its scope amendment was not granted
+in time), so the MCP `fishhawk_start_campaign` tool carried the override first. The CLI flag has since landed as the
+small typed-wrapper follow-up (see `campaign` above).
+
+## Compliance-export internals (E9.4 / #1607)
+
+`cmd/fishhawk/export.go::runExport` is the reference consumer of `GET /v0/audit/export`(`.csv`); the operator behavior
+is documented under `export` above. Implementation notes:
+
+- `paginate` follows the `X-Fishhawk-Export-Complete` / `X-Fishhawk-Export-Next-Cursor` header continuation
+  automatically, assembling ONE complete bounded file.
+- `assembleJSONExport` keeps each `runs` value + `schema`/`exported_at` as `json.RawMessage`, so run subtrees are
+  byte-preserved and the assembled body is exactly the three-field Export v1 shape the verifier's
+  `DisallowUnknownFields` `ParseExport` accepts. It unions the per-page `runs` maps (disjoint — the global partition
+  is first-page-only), erroring on a duplicate run key or a complete=false page with no cursor.
+- `assembleCSVExport` concatenates pages keeping only page 1's header row, erroring on a header mismatch.
+- `writeExportOutput` writes `--out` atomically (temp file + rename).
+- Client methods `ExportAudit`/`ExportAuditCSV`/`exportRaw` in `cli/internal/httpclient/httpclient.go` return the raw
+  body + parsed continuation headers.
+- The pgtest-backed cross-module round-trip through the built `fishhawk-verify` binary (seed → export → verify exit 0;
+  tamper → exit 1 `hash_mismatch`) lives in `backend/internal/server/audit_export_roundtrip_test.go`.
+
+## Onboarding preflight internals (E29.5; `--spec-only` E36.1 / #1639)
+
+`cmd/fishhawk/doctor_onboarding.go` extends `fishhawk doctor` (`doctor.go`) into the per-repo onboarding preflight
+documented above. Implementation notes:
+
+- `checkOnboardingReadiness(backendURL, token, repo)` calls the E29.4 endpoint
+  (`GET /v0/onboarding/readiness?repo=owner/name`, served by `backend/internal/server/onboarding.go`) ONCE via the
+  `doctorHTTPDo` seam and expands its payload into one `checkResult` per precondition: **app installed** (fail +
+  install-URL remediation when not installed), **reviewer available: `<provider>`** per declared reviewer (fail
+  carrying the adapter `missing_hint` verbatim), **token scope adequate** (fail listing `scopes.missing` + a
+  `fishhawkd token issue` reissue hint), and **workflow spec (committed) valid** (fail with the server parse/validate
+  error + a `fishhawk validate` hint when `source==fetched && !valid`; warn when `source==unavailable`).
+- Any transport error / non-200 / unresolved repo degrades to a single WARN — never a crash.
+- `checkExecutionPath(workingDir)` is the client-side complement: a shallow `yaml.v3` parse of the discovered
+  `.fishhawk/workflows.yaml` that reports ok only when EVERY stage declares a non-empty executor (agent, human, or
+  delegate) and FAILs naming the unconfigured stage(s) — a mixed workflow (some stages configured, at least one not)
+  is flagged (an E29.5 approval condition).
+- The `--repo` flag targets the readiness probe, auto-detected from git origin via `detectGitHubRepo` when unset.
+- No backend changes were needed: E29.4 ships every server-side probe.
+- `--spec-only` (E36.1 / #1639) restricts the run to the two environment-free rungs — `checkSpec` (schema validity) +
+  `checkExecutionPath` (per-stage executor coverage) — and skips every docker/backend/token/MCP/git/gh/onboarding rung.
+
+Operator guide: `docs/onboarding.md`.
+
+## Init internals (E29.3)
+
+`cmd/fishhawk/init.go::runInit` implements the `fishhawk init` behavior documented above. Implementation notes:
+
+- Resolves the repo root by walking up from `--working-dir` to the `.git` boundary (`resolveRepoRoot`, mirroring
+  `spec_discover.go`; falls back to the working dir when no `.git`).
+- Writes `<root>/.fishhawk/workflows.yaml` via the E29.1 `spec.Generate` (`cli/internal/spec`), which validates its
+  own output and fails closed on an invalid delta.
+- `bridge.EnsureAgentDocs` (E29.2, `cli/internal/bridge`) ensures the AGENTS.md managed block + the CLAUDE.md
+  `@AGENTS.md` import — idempotent, with per-file status reported.
+- The printed App-install prerequisite URL (`https://github.com/apps/fishhawk/installations/new`) is the same URL
+  `doctor_onboarding.go` emits.
+- Closes by calling `runDoctor` with the equivalent flags (soft — a doctor failure is reported but does not fail
+  `init`, because the scaffold succeeded).
+- Purely additive: reuses E29.1 + E29.2; no schema/API/state changes.
+
+## Global flags
+
+| Flag | Env | Default |
+|---|---|---|
+| `--backend-url` | `FISHHAWK_BACKEND_URL` | `http://localhost:8080` |
+| `--token` | `FISHHAWK_TOKEN` | `""` (dev backends with stubbed auth) |
+| `--timeout` | — | `60s` |
+
+`--token` will become required once auth is enforced everywhere; for now most dev backends accept anonymous calls via the `authStub` middleware. When `--token` / `FISHHAWK_TOKEN` is empty, subcommands fall back to a stored credential minted by `fishhawk token login` (keyed by `--backend-url`); an explicit flag/env token always wins over the stored one.
+
+`token login` reads one extra input, `--client-id` / `FISHHAWK_OAUTH_CLIENT_ID` (the OAuth App `client_id`); when unset it is discovered from the backend, so most operators never set it.
+
+**Enable Device Flow (setup).** The OAuth App backing `FISHHAWK_OAUTH_CLIENT_ID` must have GitHub's per-app **Enable Device Flow** checkbox turned on (GitHub → Settings → Developer settings → the App → check **Enable Device Flow** → Update application). Until it is, GitHub answers the device-code request with `device_flow_disabled` — in either a non-2xx error body or a 200 response with no `device_code` — and `token login` now appends an actionable hint naming the exact checkbox location on top of GitHub's error text, rather than surfacing `error_description` verbatim (#1752).
+
+## Build and test
+
+From the repo root (workspace-aware):
+
+    go build ./cli/...
+    go test -race ./cli/...
+
+Or from this directory directly:
+
+    go build ./...
+    go test ./...
+
+## Local invocation
+
+    # Start a run
+    fishhawk run start \
+      --backend-url http://localhost:8080 \
+      --repo kuhlman-labs/fishhawk \
+      --workflow feature_change \
+      --workflow-sha $(git rev-parse HEAD)
+
+    # Watch its state
+    fishhawk run status <run-id>
+
+    # Pipe a machine-readable Run into jq (handy for demo / status loops)
+    fishhawk run status <run-id> --output json | jq .state
+
+    # List recent runs
+    fishhawk run list --state running --limit 25
+
+    # Mint a user-bound token via the OAuth device flow, then reuse it
+    # implicitly (stored per backend URL; no --token needed afterwards).
+    # login prints the user_code + verification_uri to stderr and polls
+    # until you authorize in the browser:
+    $ fishhawk token login --backend-url http://localhost:8080
+    To authorize, visit https://github.com/login/device
+    and enter code: WDJB-MJHT
+    Waiting for authorization…
+    Logged in as github:octocat (scope: operator). Token stored for
+    http://localhost:8080. (v0 tokens do not expire.)
+
+    # token list shows the stored credential — subject / scope / provider /
+    # expiry — without contacting the backend or printing the secret:
+    $ fishhawk token list
+    http://localhost:8080
+      subject:  github:octocat
+      scope:    operator
+      provider: github
+      expiry:   none (v0)
+
+    # Approve the plan stage on a run from the terminal (ADR-019 / #320)
+    fishhawk plan approve <run-id> --reason "scope looks right"
+
+    # Reject — recording a reason is encouraged but not required
+    fishhawk plan reject <run-id> --reason "scope too wide; split the migration"
+
+    # Inspect the audit log without leaving the terminal
+    fishhawk audit list <run-id>
+    fishhawk audit list <run-id> --category approval_submitted --output json | jq .
+
+    # Follow a run's audit log in a side terminal
+    fishhawk audit tail <run-id> --interval 1s
+
+## See also
+
+- `docs/api/v0.openapi.yaml` — the contract this CLI consumes.
+- `docs/api/v0.md` — human-readable companion.
+- `docs/MVP_SPEC.md` §5.1.4 — CLI component definition.
